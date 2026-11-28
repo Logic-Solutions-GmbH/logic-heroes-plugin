@@ -101,6 +101,7 @@ Definitive carriage rejections have the same cleanup contract in offer, HANDSHAK
 ## Inspect and watch
 
 - `service-status.ts <service-id> [--download]` shows the service's `carriage` and `carriageConsistency`, then folds current strategies, events, and attachments into one view. Read FCL/LCL/FTL/LTL there instead of guessing from the key name or packaging text.
+- `service-capabilities.ts <service-id> [--strategy RFQ|HANDSHAKE|DIRECT_ASSIGNMENT|DIRECT_QUOTE] [--json]` asks Heroes what this tenant may do right now: operational service actions, or with `--strategy` the exact steps it may record and what each requires (`providerRef`, a target tenant). Run it before an unfamiliar move or when a move was refused; it replaces guessing which side's turn it is. It is advisory (Heroes re-checks on the write) and each call is a metered read, so do not poll it.
 - `upload-attachment.ts <event-id> <payload-folder>` adds one multipart attachment to an existing event without changing its strategy step. Use it to prove attachment-only watcher changes.
 - After an outbound nonterminal move, run `watch-service.ts <service-id> --interval <seconds> --timeout <seconds> --download-dir <directory>`.
 - The watcher compares both strategy steps and attachment IDs because transition and upload are non-atomic. Exit `0` means change detected and new documents downloaded; exit `3` means timeout with no change. Preserve these meanings.
