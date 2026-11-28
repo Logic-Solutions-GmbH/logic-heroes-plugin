@@ -16,6 +16,7 @@ type RecordedRequest = {
   url?: string;
   apiKey?: string;
   body: Buffer;
+  locationFormat?: string;
 };
 
 async function listen(server: ReturnType<typeof createServer>): Promise<number> {
@@ -128,6 +129,7 @@ function heroesStub(requests: RecordedRequest[], options: StubOptions = {}) {
       method: request.method,
       url: request.url,
       apiKey: request.headers['x-api-key'] as string | undefined,
+      locationFormat: request.headers['x-heroes-location-format'] as string | undefined,
       body,
     });
     const url = request.url ?? '';
@@ -679,6 +681,26 @@ test('resuming on a caller-supplied journey releases services but never that jou
       assert.equal(printed.reason, 'service_create_rejected');
       assert.equal(printed.releasedJourney, null);
       assert.equal(printed.journeyId, 'caller-journey-9');
+    },
+  );
+});
+
+test('the resume journey service read asks for canonical locations; writes do not send the header', async () => {
+  await withStub(
+    'heroes-compose-offer-location-format-',
+    {
+      serviceCreate: (response) => {
+        response.writeHead(400, { 'content-type': 'application/json' });
+        response.end(JSON.stringify({ success: false, message: 'Template "oceanfreight" is deprecated' }));
+      },
+    },
+    async ({ workspace, port, requests }) => {
+      const specPath = writeSpec(workspace, hapagSpec());
+      await runTool(workspace, port, ['compose-offer.ts', specPath, '--journey-id', 'caller-journey-9']);
+
+      const read = requests.find((request) => request.url === '/api/journeys/caller-journey-9/services');
+      assert.equal(read?.locationFormat, 'google_v1');
+      for (const write of writeRequests(requests)) assert.equal(write.locationFormat, undefined);
     },
   );
 });

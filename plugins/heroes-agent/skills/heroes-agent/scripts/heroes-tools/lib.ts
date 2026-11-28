@@ -124,7 +124,25 @@ interface ApiOptions {
   apiKey: string;
   body?: unknown;
   query?: Record<string, string | undefined>;
+  /** Extra request headers. `x-api-key` and `content-type` are always set by the client. */
+  headers?: Record<string, string>;
 }
+
+/**
+ * Heroes answers 409 `location_format_unsupported` when a service read would contain a canonical
+ * (Google place) location and the caller did not send this header. Reads that return a service
+ * must send it so a counterparty's canonical locations cannot break them.
+ * Source: logic-heroes apps/api/src/modules/journeys/routes/services.ts (`sendLocationCompatible`).
+ */
+export const LOCATION_FORMAT_HEADERS: Readonly<Record<string, string>> = Object.freeze({
+  'X-Heroes-Location-Format': 'google_v1',
+});
+
+export const LOCATION_FORMAT_UNSUPPORTED = 'location_format_unsupported';
+
+const LOCATION_FORMAT_HINT =
+  'This service carries canonical (Google place) locations. Read it with the ' +
+  '"X-Heroes-Location-Format: google_v1" header; the bundled service reads already send it.';
 
 function apiErrorDetail(value: unknown): string | undefined {
   if (typeof value === 'string') return value.trim() || undefined;
@@ -156,6 +174,7 @@ async function requestJson<T>(
   const res = await fetch(url, {
     method: opts.method,
     headers: {
+      ...(opts.headers ?? {}),
       'x-api-key': opts.apiKey,
       ...(opts.body ? { 'content-type': 'application/json' } : {}),
     },
@@ -182,7 +201,11 @@ async function requestJson<T>(
       apiErrorDetail(json?.message ?? json?.error ?? json) ??
       (text && !json ? text : undefined) ??
       res.statusText;
-    const parts = [code, detail].filter((part) => !!part);
+    const parts = [
+      code,
+      detail,
+      code === LOCATION_FORMAT_UNSUPPORTED ? LOCATION_FORMAT_HINT : undefined,
+    ].filter((part) => !!part);
     const message = parts
       .filter((part, index) => index === 0 || !code || !part.includes(code))
       .join(': ');
@@ -702,6 +725,7 @@ export async function fetchServiceCarriage(
     method: 'GET',
     path: `/services/${serviceId}`,
     apiKey,
+    headers: LOCATION_FORMAT_HEADERS,
   });
   return {
     carriage:
