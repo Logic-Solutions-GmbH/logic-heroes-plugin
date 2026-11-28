@@ -14,7 +14,7 @@ const launcher = join(pluginRoot, 'scripts', 'run-tool.mjs');
 
 const SERVICE = '11111111-1111-4111-8111-111111111111';
 
-type Recorded = { method?: string; url?: string; body: any };
+type Recorded = { method?: string; url?: string; headers?: IncomingMessage['headers']; body: any };
 
 function instance(strategyKey: string, currentStepKey: string, completedAt: string | null = null) {
   return {
@@ -38,7 +38,7 @@ async function withStub(
     const chunks: Buffer[] = [];
     for await (const chunk of request) chunks.push(Buffer.from(chunk));
     const raw = Buffer.concat(chunks).toString('utf8');
-    requests.push({ method: request.method, url: request.url, body: raw ? JSON.parse(raw) : undefined });
+    requests.push({ method: request.method, url: request.url, headers: request.headers, body: raw ? JSON.parse(raw) : undefined });
     const send = (status: number, payload: unknown) => {
       response.writeHead(status, { 'content-type': 'application/json' });
       response.end(JSON.stringify(payload));
@@ -197,4 +197,33 @@ test('a wrong-actor refusal from Heroes is surfaced and exits non-zero', async (
     assert.match(result.stderr + result.stdout, /403/);
     assert.match(result.stderr + result.stdout, /Only the RFQ provider can record this step/);
   }, 403);
+});
+
+test('--idempotency-key and --event-at are sent, and a rerun posts a byte-identical body', async () => {
+  const at = '2026-11-28T09:30:00Z';
+  await withStub([instance('RFQ', 'QUOTED')], async ({ port, requests }) => {
+    const args = ['end-quotation.ts', SERVICE, '--step', 'withdraw', '--idempotency-key', `${SERVICE}-withdraw-1`, '--event-at', at];
+    assert.equal((await runTool(port, args)).code, 0);
+    assert.equal((await runTool(port, args)).code, 0);
+    const [first, second] = posts(requests);
+    assert.equal(first.headers?.['idempotency-key'], `${SERVICE}-withdraw-1`);
+    assert.equal(first.body.eventAt, at);
+    assert.deepEqual(first.body, second.body);
+  });
+});
+
+test('without the flags no Idempotency-Key is sent', async () => {
+  await withStub([instance('RFQ', 'QUOTED')], async ({ port, requests }) => {
+    assert.equal((await runTool(port, ['end-quotation.ts', SERVICE, '--step', 'reject'])).code, 0);
+    assert.equal(posts(requests)[0].headers?.['idempotency-key'], undefined);
+  });
+});
+
+test('a key without --event-at is refused before any request', async () => {
+  await withStub([instance('RFQ', 'QUOTED')], async ({ port, requests }) => {
+    const result = await runTool(port, ['end-quotation.ts', SERVICE, '--step', 'reject', '--idempotency-key', 'k-1']);
+    assert.notEqual(result.code, 0);
+    assert.match(result.stderr + result.stdout, /--idempotency-key needs --event-at/);
+    assert.equal(requests.length, 0);
+  });
 });

@@ -14,6 +14,9 @@
  *   npx tsx end-quotation.ts <serviceId> --step reject|cancel|withdraw \
  *       [<payload-folder>] [--reason <text>] [--name <eventName>] [--lo-code <UNLOCODE>]
  *
+ * Rerun-safe: add --idempotency-key <key> --event-at <ISO-8601 with Z/offset>; repeat both exactly on a rerun
+ * (see references/api-contract.md).
+ *
  * Example:
  *   npx tsx end-quotation.ts 0cbe6011-... --step withdraw --reason "Space no longer available"
  */
@@ -25,6 +28,7 @@ import {
   readPayloadFolder,
   resolveRfqEnd,
   createEventWithAttachment,
+  idempotencyFlags,
   RFQ_END_MOVES,
   heading,
   kv,
@@ -34,7 +38,8 @@ import {
 
 const USAGE =
   'Usage: npx tsx end-quotation.ts <serviceId> --step reject|cancel|withdraw ' +
-  '[<payload-folder>] [--reason <text>] [--name <eventName>] [--lo-code <UNLOCODE>]';
+  '[<payload-folder>] [--reason <text>] [--name <eventName>] [--lo-code <UNLOCODE>] ' +
+  '[--idempotency-key <key> --event-at <ISO-8601>]';
 
 const EVENT_NAMES: Record<RfqEnd, string> = {
   reject: 'Quotation Rejected',
@@ -44,6 +49,7 @@ const EVENT_NAMES: Record<RfqEnd, string> = {
 
 run(async (config) => {
   const { positional, flags } = parseArgs(process.argv.slice(2));
+  const idem = idempotencyFlags(flags);
   const serviceId = positional[0];
   const folder = positional[1];
   const step = flagString(flags, 'step');
@@ -77,9 +83,11 @@ run(async (config) => {
   const { event, attachmentMode } = await createEventWithAttachment(config, {
     serviceId,
     apiKey,
+    idempotencyKey: idem.idempotencyKey,
     event: {
       name,
       loCode,
+      eventAt: idem.eventAt,
       strategy: { strategyKey: 'RFQ', stepKey: move.stepKey },
     },
     payload,
