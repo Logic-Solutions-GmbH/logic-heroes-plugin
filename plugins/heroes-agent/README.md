@@ -205,6 +205,28 @@ node plugins/heroes-agent/scripts/init-peer.mjs temporary-peer --tenant-key smok
 
 `--check` runs locked installation, TypeScript typechecking, offline runtime unit tests, and cross-platform helper integration checks from the correct working directories. The helper checks create a real nested peer destination under the operating system's temporary directory, confirm the `self/.env` stub is created with a blank `API_KEY`, verify overwrite refusal, and clean up afterward.
 
+### Running the tests
+
+All tests are offline: they run bundled tools against local stub servers and need no Heroes tenant or API key (they use the placeholder key `test-only-key`).
+
+```text
+cd plugins/heroes-agent
+node scripts/setup-tools.mjs --check     # npm ci, typecheck, all tests, helper checks
+node scripts/validate-portability.mjs    # static repository safety checks
+```
+
+To iterate on the runtime without reinstalling, run these from `plugins/heroes-agent/skills/heroes-agent/scripts/heroes-tools` after one `npm ci`:
+
+```text
+npm run typecheck
+npm test                                  # node --import tsx --test test/*.test.ts
+node --import tsx --test test/lib.test.ts # one test file
+```
+
+Add a test file under `test/` for every new or changed tool. Existing `*-cli.test.ts` files show the pattern: start a local HTTP server that mimics the Heroes API contract, run the tool through `scripts/run-tool.mjs`, and assert on the requests it made and its output.
+
+GitHub Actions (`.github/workflows/test.yml`) runs `setup-tools.mjs --check` on Node 18 and 22 and `validate-portability.mjs` for every pull request and every push to `main`. A change should pass the same commands locally before it is pushed.
+
 From the peer workspace, use `node <plugin-root>/scripts/run-tool.mjs <script-name> <arguments>` to run a bundled TypeScript tool. The launcher keeps that peer workspace as the current directory, so `self/.env`, intake, and rate-book defaults resolve there. Network scripts require local credentials.
 
 To add one document to an existing event without changing its strategy step, stage exactly one non-hidden file and run:
