@@ -194,7 +194,7 @@ Representative prompts:
 
 The agent confirms identity at session start, derives maker/taker per move, consults the railway before mutations, and asks the human only for genuine commitments. Payload staging accepts exactly one non-hidden file.
 
-RFQ initiation prints the new service ID. The requester must hand that ID to the provider through the existing business channel. The provider then runs `service-status.ts <service-id>`. The current Heroes requests endpoint does not enumerate RFQ strategies, so `list-requests.ts` is HANDSHAKE-only. This is a current API limitation, not automatic RFQ discovery.
+RFQ initiation prints the new service ID. The requester must hand that ID to the provider through the existing business channel. The provider then runs `service-status.ts <service-id>`. The current Heroes requests endpoint does not enumerate RFQ strategies, so `list-requests.ts` lists HANDSHAKE and DIRECT_ASSIGNMENT requests only. This is a current API limitation, not automatic RFQ discovery.
 
 ## Local development
 

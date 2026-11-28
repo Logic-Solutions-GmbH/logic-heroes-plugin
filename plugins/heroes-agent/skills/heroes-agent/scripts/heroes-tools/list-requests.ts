@@ -1,10 +1,14 @@
 /**
- * list-requests — discover HANDSHAKE requests, either direction.
+ * list-requests — discover open HANDSHAKE and DIRECT_ASSIGNMENT requests, either direction.
  *
- * - `--direction incoming` — HANDSHAKE requests addressed to you.
- * - `--direction outgoing` — HANDSHAKE requests you've sent and their status.
+ * - `--direction incoming` — requests addressed to you.
+ * - `--direction outgoing` — requests you've sent and their status.
+ * - `--direction all` — both.
  *
- * The current Heroes requests endpoint does not enumerate RFQ strategies. An
+ * Each line names the strategy and step, so the answer is `accept-strategy.ts` /
+ * `reject-strategy.ts` (they pick the legal step for that strategy). The current Heroes requests
+ * endpoint does not enumerate RFQ or DIRECT_QUOTE instances (logic-heroes
+ * `getServiceRequestsForTenant` selects HANDSHAKE and DIRECT_ASSIGNMENT only). An
  * RFQ requester must hand the returned service ID to the provider through the
  * existing business channel; the provider then inspects it with service-status.ts.
  *
@@ -12,7 +16,7 @@
  * not a different credential (see docs/adr/0002 — maker/taker is per-move).
  *
  * Usage:
- *   npx tsx list-requests.ts --direction incoming|outgoing
+ *   npx tsx list-requests.ts --direction incoming|outgoing|all
  *
  * Example:
  *   npx tsx list-requests.ts --direction incoming
@@ -28,7 +32,7 @@ run(async (config) => {
 
   const apiKey = requireApiKey(config);
 
-  heading(`HANDSHAKE requests (${direction})`);
+  heading(`Open HANDSHAKE / DIRECT_ASSIGNMENT requests (${direction})`);
   const data = await api<any>(config, {
     method: 'GET',
     path: '/services/requests',
@@ -47,7 +51,7 @@ run(async (config) => {
 
   for (const it of items) {
     const serviceId = it.serviceId ?? it.service?.id ?? '—';
-    const strategy = it.strategyKey ?? it.strategy?.strategyKey ?? 'HANDSHAKE';
+    const strategy = it.strategyKey ?? it.strategy?.strategyKey ?? '—';
     const step = it.currentStepKey ?? it.stepKey ?? it.status ?? '—';
     console.log(`  • ${serviceId}   ${strategy} / ${step}`);
   }
