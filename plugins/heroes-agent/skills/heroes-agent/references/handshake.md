@@ -13,6 +13,21 @@ INITIATED -> ACCEPTED
 | ACCEPTED | named taker | `providerRef` | `accept-strategy.ts <service-id> --provider-ref <ref> [payload-folder]` |
 | REJECTED | named taker | none | `reject-strategy.ts <service-id> [--reason <text>]` |
 
+### One-call creation and reverse requests
+
+`create-shipment.ts ... --atomic` replaces the three writes (journey, service, opening event) with one `POST /journeys/arrange-shipment`. It is a single transaction: if any part is refused, **nothing is created and nothing is charged**, and the error names the part (`journey`, `service` or `strategy`). There is no journey to release or resume, so `--atomic` cannot be combined with `--journey-id`. The stepwise path stays the default and keeps its `--journey-id` recovery.
+
+Only `--atomic` offers:
+
+| Flag | Effect |
+| --- | --- |
+| `--role assignee` | A **reverse** request. You do the service, and the target, as assigner, is asked to confirm. The target answers with the same `accept-strategy.ts` / `reject-strategy.ts`. Default `assigner`: you hand the service out. |
+| `--strategy DIRECT_ASSIGNMENT` | Open DIRECT_ASSIGNMENT (the target confirms or declines) instead of HANDSHAKE. These are the only two strategies the endpoint opens. |
+| `--idempotency-key <key>` | A rerun with the same key and arguments replays the original result (`replayed`) and creates nothing. Without `--event-at` the body carries no timestamp, so the rerun is identical. A multipart payload is not re-uploaded on a replay; check `service-status.ts`, then use `upload-attachment.ts` if it is missing. |
+| `--event-at <ISO-8601 with Z/offset>` | Pin the opening event time. Optional; Heroes uses the time of the call otherwise. |
+
+Small text payloads (up to 8 KB) ride inside the call. Anything larger or binary is uploaded to the returned event right afterwards; that one step is not part of the transaction. Collaborators are added after creation exactly as on the stepwise path. RFQ and DIRECT_QUOTE are not opened by this endpoint: use `request-quotation.ts` and `compose-offer.ts`.
+
 `accept-strategy.ts` and `reject-strategy.ts` read the service's open strategy instance first and post the step that is legal for it, so the same two commands answer every request `list-requests.ts` shows:
 
 | Open instance | `accept-strategy.ts` posts | `reject-strategy.ts` posts | `--provider-ref` on accept |
