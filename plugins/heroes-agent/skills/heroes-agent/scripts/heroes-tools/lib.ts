@@ -804,6 +804,107 @@ export async function fetchSnapshot(
   return { instances, events, attachments };
 }
 
+// ---------------------------------------------------------------------------
+// Answering an incoming request (accept / reject)
+// ---------------------------------------------------------------------------
+
+export type AnswerKind = 'accept' | 'reject';
+
+export interface AnswerMove {
+  strategyKey: string;
+  /** The open step this answer is legal from. */
+  fromStepKey: string;
+  stepKey: string;
+  /** Heroes refuses the step without `providerRef` when true. */
+  providerRefRequired: boolean;
+}
+
+/**
+ * The taker-side answers to a request this peer received, per strategy. Mirrors the registry in
+ * logic-heroes `packages/services/src/journeys/strategies/registry.ts` (HANDSHAKE, DIRECT_ASSIGNMENT,
+ * DIRECT_QUOTE) and the `providerRef` rules in `apps/api/src/modules/journeys/routes/events.ts`.
+ * RFQ has its own tools (`quote-request.ts`, `accept-quotation.ts`) and is deliberately absent.
+ */
+export const STRATEGY_ANSWERS: Readonly<
+  Record<string, { openStep: string; accept: AnswerMove; reject: AnswerMove }>
+> = {
+  HANDSHAKE: {
+    openStep: 'INITIATED',
+    accept: { strategyKey: 'HANDSHAKE', fromStepKey: 'INITIATED', stepKey: 'ACCEPTED', providerRefRequired: true },
+    reject: { strategyKey: 'HANDSHAKE', fromStepKey: 'INITIATED', stepKey: 'REJECTED', providerRefRequired: false },
+  },
+  DIRECT_ASSIGNMENT: {
+    openStep: 'ASSIGNED',
+    accept: { strategyKey: 'DIRECT_ASSIGNMENT', fromStepKey: 'ASSIGNED', stepKey: 'CONFIRMED', providerRefRequired: true },
+    reject: { strategyKey: 'DIRECT_ASSIGNMENT', fromStepKey: 'ASSIGNED', stepKey: 'DECLINED', providerRefRequired: false },
+  },
+  DIRECT_QUOTE: {
+    openStep: 'QUOTED',
+    accept: { strategyKey: 'DIRECT_QUOTE', fromStepKey: 'QUOTED', stepKey: 'ACCEPTED', providerRefRequired: false },
+    reject: { strategyKey: 'DIRECT_QUOTE', fromStepKey: 'QUOTED', stepKey: 'REJECTED', providerRefRequired: false },
+  },
+};
+
+/**
+ * Read the service's strategy instances and pick the legal accept/reject step for the one that is open.
+ * Fails before any write when nothing is open, when the open strategy is not one this answer covers,
+ * or when it has moved past the step an answer is legal from. `expectStrategy` turns a mismatch into a
+ * refusal instead of silently answering a different kind of request.
+ */
+export async function resolveStrategyAnswer(
+  config: Config,
+  args: { serviceId: string; apiKey: string; kind: AnswerKind; expectStrategy?: string },
+): Promise<AnswerMove> {
+  const raw = await api<any>(config, {
+    method: 'GET',
+    path: `/services/${args.serviceId}/strategies`,
+    apiKey: args.apiKey,
+  });
+  const list: any[] = Array.isArray(raw) ? raw : (raw?.instances ?? []);
+  const open = list.filter((i) => i && (i.completedAt === null || i.completedAt === undefined));
+  const describe = (i: any) => `${i.strategyKey ?? '?'}/${i.currentStepKey ?? i.stepKey ?? '?'}`;
+
+  if (open.length === 0) {
+    throw new Error(
+      `Service ${args.serviceId} has no open strategy instance to ${args.kind}. ` +
+        'Run service-status.ts to see its history.',
+    );
+  }
+  if (open.length > 1) {
+    throw new Error(
+      `Service ${args.serviceId} has ${open.length} open strategy instances (${open.map(describe).join(', ')}); ` +
+        'Heroes allows one. Run service-status.ts and stop.',
+    );
+  }
+  const instance = open[0];
+  const strategyKey = String(instance.strategyKey ?? '');
+  const stepKey = String(instance.currentStepKey ?? instance.stepKey ?? '');
+
+  if (args.expectStrategy && args.expectStrategy !== strategyKey) {
+    throw new Error(
+      `Service ${args.serviceId} has an open ${describe(instance)} instance, not ${args.expectStrategy}. Nothing was sent.`,
+    );
+  }
+  const answers = STRATEGY_ANSWERS[strategyKey];
+  if (!answers) {
+    const rfqHint =
+      strategyKey === 'RFQ'
+        ? ' RFQ is answered with quote-request.ts, counter-quotation.ts, or accept-quotation.ts.'
+        : '';
+    throw new Error(
+      `Service ${args.serviceId} has an open ${describe(instance)} instance. ` +
+        `accept/reject covers ${Object.keys(STRATEGY_ANSWERS).join(', ')}.${rfqHint}`,
+    );
+  }
+  if (stepKey !== answers.openStep) {
+    throw new Error(
+      `Service ${args.serviceId} is at ${strategyKey}/${stepKey}; an answer is legal only from ` +
+        `${strategyKey}/${answers.openStep}. Nothing was sent.`,
+    );
+  }
+  return answers[args.kind];
+}
+
 /** Resolve a short-lived CDN download URL for an attachment. */
 export async function attachmentDownloadUrl(
   config: Config,
