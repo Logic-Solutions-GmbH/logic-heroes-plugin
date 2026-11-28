@@ -74,7 +74,8 @@ const fail = (status: number, code: string, message: string, details: unknown = 
 /** Stub for service-status: the service read carries the given lifecycle (omitted when `undefined`). */
 function statusHandler(lifecycle: unknown) {
   return (request: Recorded): Reply => {
-    const path = request.url ?? '';
+    // pathname only: the events read may carry paging parameters (limit/offset)
+    const path = new URL(request.url ?? '/', 'http://stub').pathname;
     if (path === `/api/services/${SERVICE}`) {
       return ok({ id: SERVICE, ...(lifecycle === undefined ? {} : { lifecycle }) });
     }
