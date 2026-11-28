@@ -332,7 +332,7 @@ test('RFQ watcher observes a quote and downloads its document through the public
         id: 'rfq-instance-1', strategyKey: 'RFQ',
         currentStepKey: strategyReads === 1 ? 'REQUESTED' : 'QUOTED',
       }] }));
-    } else if (request.url === '/api/services/rfq-service-1/events') {
+    } else if (request.url === '/api/services/rfq-service-1/events?limit=500&offset=0') {
       response.writeHead(200, { 'content-type': 'application/json' });
       response.end(JSON.stringify({ data: strategyReads === 1
         ? [{ id: 1, name: 'Quotation Request' }]

@@ -350,7 +350,7 @@ test('service-status shows declared carriage and the server consistency view', a
         });
       }
       if (request.url === '/api/services/service-status-1/strategies') return json(response, 200, []);
-      if (request.url === '/api/services/service-status-1/events') return json(response, 200, []);
+      if (request.url === '/api/services/service-status-1/events?limit=500&offset=0') return json(response, 200, []);
       if (request.url === '/api/services/service-status-1/assets/manifest') {
         return json(response, 200, {
           entries: [
@@ -372,7 +372,7 @@ test('service-status shows declared carriage and the server consistency view', a
       assert.deepEqual(requests.map((request) => request.url), [
         '/api/services/service-status-1',
         '/api/services/service-status-1/strategies',
-        '/api/services/service-status-1/events',
+        '/api/services/service-status-1/events?limit=500&offset=0',
         '/api/services/service-status-1/assets/manifest',
       ]);
       assert.match(result.stdout, /Carriage/);
