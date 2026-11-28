@@ -22,7 +22,7 @@ Metered responses carry `X-Credits-Charged`, `X-Credits-Status`, `X-Credits-Bala
 
 A write whose response is lost (timeout, dropped connection) cannot be told from one that failed. Heroes honours an `Idempotency-Key` header on `POST /services/{id}/events`, the batch advance, and `arrange-offer`/`arrange-shipment`: a repeat with the same key and the same path and body returns the stored response with `Idempotent-Replayed: true`, charges nothing, and writes nothing.
 
-The bundled move tools `quote-request.ts`, `counter-quotation.ts`, `accept-quotation.ts`, `accept-strategy.ts` and `reject-strategy.ts` accept:
+The bundled move tools `quote-request.ts`, `counter-quotation.ts`, `accept-quotation.ts`, `accept-strategy.ts`, `reject-strategy.ts` and `end-quotation.ts` accept:
 
 ```text
 --idempotency-key <key> --event-at <ISO-8601 instant with Z or offset>
