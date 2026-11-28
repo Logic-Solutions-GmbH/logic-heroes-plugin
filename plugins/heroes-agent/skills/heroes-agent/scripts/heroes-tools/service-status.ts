@@ -18,6 +18,7 @@ import {
   requireApiKey,
   fetchServiceCarriage,
   fetchSnapshot,
+  describeLifecycle,
   getServiceManifest,
   downloadAttachment,
   heading,
@@ -52,6 +53,9 @@ run(async (config) => {
       ? JSON.stringify(carriageView.carriageConsistency, null, 2)
       : '  (not available)',
   );
+
+  heading('Lifecycle');
+  for (const line of describeLifecycle(carriageView.lifecycle)) console.log(`  ${line}`);
 
   heading('Assets (manifest)');
   // A manifest read failure must not hide the rest of the status picture.

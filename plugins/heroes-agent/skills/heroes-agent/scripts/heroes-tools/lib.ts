@@ -316,6 +316,33 @@ function errorHint(
         '. Shrink or split the payload; nothing was recorded.',
     };
   }
+  if (code === 'SERVICE_CLOSED') {
+    const operation = typeof details.operation === 'string' ? ` (${details.operation.replace(/_/g, ' ')})` : '';
+    return {
+      hint:
+        `The service was closed by its assigner, so Heroes refuses new scope${operation}. Nothing was changed. ` +
+        'Only the assigner can continue, by reopening it with reopen-service.ts; ask the human before doing so.',
+    };
+  }
+  if (code === 'SERVICE_LIFECYCLE_NOT_APPLICABLE') {
+    return {
+      hint:
+        'This is a reusable OFFER service. Offers have no open/completed/closed lifecycle; they follow their quote and ' +
+        'acceptance strategy instead.',
+    };
+  }
+  if (code === 'SERVICE_COMPLETION_CONDITION_HOLDS') {
+    const evidence = [details.evidenceMilestoneIds, details.childServiceIds]
+      .filter(Array.isArray)
+      .flat()
+      .map(String);
+    return {
+      hint:
+        'The service still satisfies its automatic completion rule, so it would complete again at once. ' +
+        (evidence.length ? `Evidence: ${evidence.join(', ')}. ` : '') +
+        'Only the assigner can remove the closing milestone instances; that is a human decision. Nothing was changed.',
+    };
+  }
   if (code === 'IDEMPOTENCY_CONFLICT') {
     return { hint: 'This Idempotency-Key was already used with a different request. Use a new key for a different request.' };
   }
@@ -914,9 +941,21 @@ export interface ServiceSnapshot {
   attachments: Attachment[];
 }
 
+/**
+ * Lifecycle of a shipment service (logic-heroes `serviceLifecycleSchema`). `null` on a reusable OFFER service,
+ * which is outside the lifecycle; `undefined` when the API did not report it.
+ */
+export interface ServiceLifecycle {
+  status: 'open' | 'completed' | 'closed';
+  endedAt: string | null;
+  endReason: 'last_milestone' | 'child_services' | 'assigner' | null;
+  endedByTenantId: number | null;
+}
+
 export interface ServiceCarriageView {
   carriage: Record<string, unknown> | null;
   carriageConsistency: Record<string, unknown> | null;
+  lifecycle?: ServiceLifecycle | null;
 }
 
 /** Read the declared carriage promise and Heroes' evidence-based consistency view. */
@@ -940,7 +979,56 @@ export async function fetchServiceCarriage(
       service.carriageConsistency && typeof service.carriageConsistency === 'object'
         ? (service.carriageConsistency as Record<string, unknown>)
         : null,
+    // Omitted (not undefined) when the API did not report it, so "not reported" stays distinct from OFFER's null.
+    ...(service.lifecycle === null
+      ? { lifecycle: null }
+      : service.lifecycle && typeof service.lifecycle === 'object'
+        ? { lifecycle: service.lifecycle as ServiceLifecycle }
+        : {}),
   };
+}
+
+export interface LifecycleChange {
+  serviceId: string;
+  statusChanged: boolean;
+  lifecycle: ServiceLifecycle;
+  eventId: number | null;
+}
+
+/**
+ * Close or reopen a shipment service (`POST /services/{id}/close|reopen`). Only the service's ASSIGNER may do
+ * either (403 `SERVICE_CAPABILITY_DENIED` otherwise). Both are idempotent in Heroes: a repeat writes nothing and
+ * returns `statusChanged: false`, so a rerun after a lost response is safe. Source: logic-heroes
+ * `apps/api/src/modules/journeys/routes/services.ts` (`/services/:id/close`, `/reopen`).
+ */
+export async function changeServiceLifecycle(
+  config: Config,
+  args: { serviceId: string; apiKey: string; action: 'close' | 'reopen' },
+): Promise<LifecycleChange> {
+  return api<LifecycleChange>(config, {
+    method: 'POST',
+    path: `/services/${encodeURIComponent(args.serviceId)}/${args.action}`,
+    apiKey: args.apiKey,
+  });
+}
+
+/** One line per fact, for service-status and the lifecycle tools. */
+export function describeLifecycle(lifecycle: ServiceLifecycle | null | undefined): string[] {
+  if (lifecycle === undefined) return ['(not reported by this API version)'];
+  if (lifecycle === null) return ['(not applicable: a reusable OFFER service has no open/completed/closed lifecycle)'];
+  const lines = [`status           ${lifecycle.status}`];
+  if (lifecycle.status !== 'open') {
+    const why: Record<string, string> = {
+      assigner: 'closed by its assigner',
+      last_milestone: 'completed automatically: the last milestone of every relevant asset has an actual',
+      child_services: 'completed automatically: every child service has ended',
+    };
+    if (lifecycle.endedAt) lines.push(`endedAt          ${lifecycle.endedAt}`);
+    if (lifecycle.endReason) lines.push(`endReason        ${lifecycle.endReason} (${why[lifecycle.endReason] ?? 'see Heroes docs'})`);
+    if (lifecycle.endedByTenantId !== null) lines.push(`endedByTenantId  ${lifecycle.endedByTenantId}`);
+    lines.push('A closed service refuses new assets, child links and handshakes; only its assigner can reopen it.');
+  }
+  return lines;
 }
 
 /**
