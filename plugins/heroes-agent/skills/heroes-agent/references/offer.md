@@ -183,6 +183,22 @@ been recorded, and the fix is a forward correction.
 "observed": the advance can commit and then lose its response. Deleting on that guess erases a
 filed quote, so an unknown outcome keeps everything and reports it instead.
 
+### Steps 1–2 in one call: `--atomic`
+
+`POST /journeys/arrange-offer` creates the OFFER journey and **all** its services (at most 50) in one
+transaction: if any part is refused, nothing is created and nothing is charged. It is charged exactly as
+the separate calls are, and it honours an `Idempotency-Key`. `compose-offer.ts --atomic` builds that body
+from the same spec: each service is the `POST /services` body minus `journeyId`, with the spec's `rowId`
+as its `instanceKey`.
+
+The quote step (3) stays its own call: the `offer_charges` payload names each service's new id, and those
+ids exist only after the arrangement. With `--idempotency-key K` the quote step is sent with
+`K:advance`, so keys up to 120 characters are accepted.
+
+`--atomic` cannot resume (`--journey-id`): a refused arrangement leaves no journey to resume. In this
+release `--atomic` only previews — pair it with `--dry-run` to print the arrange-offer call and the quote
+step. Writing with it follows in the next change.
+
 ## The offer spec
 
 `compose-offer.ts` takes one JSON file so no business value is ever interpolated into shell
