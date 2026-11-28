@@ -189,15 +189,29 @@ filed quote, so an unknown outcome keeps everything and reports it instead.
 transaction: if any part is refused, nothing is created and nothing is charged. It is charged exactly as
 the separate calls are, and it honours an `Idempotency-Key`. `compose-offer.ts --atomic` builds that body
 from the same spec: each service is the `POST /services` body minus `journeyId`, with the spec's `rowId`
-as its `instanceKey`.
+as its `instanceKey`, which is how the returned ids are matched back to your rows.
 
 The quote step (3) stays its own call: the `offer_charges` payload names each service's new id, and those
-ids exist only after the arrangement. With `--idempotency-key K` the quote step is sent with
-`K:advance`, so keys up to 120 characters are accepted.
+ids exist only after the arrangement. So an atomic run is two writes, not one, and the failure rules
+differ from the stepwise path only where the arrangement makes them simpler:
 
-`--atomic` cannot resume (`--journey-id`): a refused arrangement leaves no journey to resume. In this
-release `--atomic` only previews — pair it with `--dry-run` to print the arrange-offer call and the quote
-step. Writing with it follows in the next change.
+| Outcome | Exit | What remains |
+| --- | --- | --- |
+| Arrangement refused (`details.part` and the row are in the output) | `9`, or `4` for the `journey` part | nothing — there is nothing to release |
+| Arrangement answer lost, or its key is still running | `7` | unknown; with `--idempotency-key` rerun the same command, without one do not rerun |
+| A service did not store `issuer`/`recipient` (read back after the arrangement) | `6` | released |
+| Quote step refused | `9` | released (services, then the journey) |
+| Quote answer lost | `10` | everything; with a key, rerun the same command |
+| Same key, different spec | `4` | nothing |
+
+With `--idempotency-key K` the arrangement is sent with `K` and the quote step with `K:advance` (so a key
+may be up to 120 characters). A rerun repeats the same bodies, and Heroes replays what it already did:
+`replayed: true` in the result. A replayed quote step does **not** upload the document again, because the
+earlier run may have attached it; the result names `upload-attachment.ts` for you to check.
+
+`--atomic` cannot resume (`--journey-id`): a refused arrangement leaves no journey to resume. It makes
+two extra reads the stepwise path does not: one `GET /services/{id}` per service, to verify the relationship.
+The stepwise path stays the default.
 
 ## The offer spec
 

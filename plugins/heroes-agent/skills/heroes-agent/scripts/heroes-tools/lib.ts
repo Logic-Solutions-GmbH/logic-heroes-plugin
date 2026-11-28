@@ -908,7 +908,7 @@ export function inlinePayloadFields(
 }
 
 /** Print the credits line and idempotent-replay notice from a write's response headers, when present. */
-function reportMeta(meta: ResponseMeta, what: string): void {
+export function reportMeta(meta: ResponseMeta, what: string): void {
   const credits = formatCredits(meta);
   if (credits) kv('credits', credits);
   if (meta.replayed) {
@@ -1663,10 +1663,76 @@ export async function arrangeShipment(
   return { result, meta, attachmentMode };
 }
 
-/** The `details.part` an arrange-shipment refusal names, when it does. */
-export function refusedPart(error: unknown): 'journey' | 'service' | 'strategy' | undefined {
+/** The `details.part` an arrange-shipment or arrange-offer refusal names, when it does. */
+export function refusedPart(error: unknown): 'journey' | 'service' | 'relationships' | 'strategy' | undefined {
+  const part = refusalDetails(error)?.part;
+  return part === 'journey' || part === 'service' || part === 'relationships' || part === 'strategy' ? part : undefined;
+}
+
+/** The `details.index` of the refused service in an arrange-offer refusal, when it names one. */
+export function refusedIndex(error: unknown): number | undefined {
+  const index = refusalDetails(error)?.index;
+  return typeof index === 'number' && Number.isInteger(index) && index >= 0 ? index : undefined;
+}
+
+function refusalDetails(error: unknown): { part?: unknown; index?: unknown } | undefined {
   if (!(error instanceof ApiError) || !error.body || typeof error.body !== 'object') return undefined;
   const body = error.body as any;
-  const part = body?.error?.details?.part ?? body?.details?.part;
-  return part === 'journey' || part === 'service' || part === 'strategy' ? part : undefined;
+  const details = body?.error?.details ?? body?.details;
+  return details && typeof details === 'object' ? details : undefined;
+}
+
+// ---------------------------------------------------------------------------
+// Atomic offer creation (journey + services in one call)
+// ---------------------------------------------------------------------------
+
+export interface ArrangedOffer {
+  journeyId: string;
+  ownerTenantKey?: string;
+  /** One row per requested service, in request order; `instanceKey` echoes the caller's own key. */
+  services: { index: number; instanceKey?: string; serviceId: string }[];
+  advanced?: unknown[];
+  skipped?: unknown[];
+  relationships?: unknown[];
+  replayed?: boolean;
+}
+
+/**
+ * Create an OFFER journey and its services in one transaction.
+ * Source: logic-heroes `apps/api/src/modules/journeys/routes/arrange-offer.ts` (`POST /journeys/arrange-offer`).
+ * If any part is refused, nothing is created and nothing is charged; the refusal carries `details.part`
+ * (journey | service | relationships | strategy) and, for a service, `details.index`.
+ *
+ * `body` is sent as given. `idempotencyKey` makes a rerun with the same key and body return the original 201 and
+ * create nothing; the refusal message says which part was refused and that nothing was created. Printing the
+ * credits and replay lines (`reportMeta`) is left to the caller, so a `--json` run keeps stdout clean.
+ */
+export async function arrangeOffer(
+  config: Config,
+  args: { apiKey: string; body: Record<string, unknown>; idempotencyKey?: string },
+): Promise<{ result: ArrangedOffer; meta: ResponseMeta }> {
+  let response: { data: ArrangedOffer; meta: ResponseMeta };
+  try {
+    response = await apiWithMeta<ArrangedOffer>(config, {
+      method: 'POST',
+      path: '/journeys/arrange-offer',
+      apiKey: args.apiKey,
+      body: args.body,
+      idempotencyKey: args.idempotencyKey,
+    });
+  } catch (error) {
+    const part = refusedPart(error);
+    if (error instanceof ApiError && part) {
+      const index = refusedIndex(error);
+      throw new ApiError(
+        error.status,
+        `${error.message}\n  Refused at the ${part} part${index === undefined ? '' : ` (services[${index}])`}. ` +
+          'The arrangement is atomic: no journey or service was created and nothing was charged.',
+        error.body,
+        error.retryAfterSeconds,
+      );
+    }
+    throw error;
+  }
+  return { result: response.data, meta: response.meta };
 }
