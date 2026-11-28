@@ -10,6 +10,9 @@
  *   npx tsx counter-quotation.ts <serviceId> --message "<text>" \
  *       [<payload-folder>] [--name <eventName>] [--lo-code <UNLOCODE>]
  *
+ * Rerun-safe: add --idempotency-key <key> --event-at <ISO-8601 with Z/offset>; repeat both exactly on a rerun
+ * (see references/api-contract.md).
+ *
  * Example:
  *   npx tsx counter-quotation.ts 0cbe6011-... --message "We can pay USD 8,000, not more."
  */
@@ -20,6 +23,7 @@ import {
   requireApiKey,
   readPayloadFolder,
   createEventWithAttachment,
+  idempotencyFlags,
   heading,
   kv,
   type Payload,
@@ -27,6 +31,7 @@ import {
 
 run(async (config) => {
   const { positional, flags } = parseArgs(process.argv.slice(2));
+  const idem = idempotencyFlags(flags);
   const serviceId = positional[0];
   const folder = positional[1];
   const message = flagString(flags, 'message');
@@ -59,9 +64,11 @@ run(async (config) => {
   const { event, attachmentMode } = await createEventWithAttachment(config, {
     serviceId,
     apiKey,
+    idempotencyKey: idem.idempotencyKey,
     event: {
       name,
       loCode,
+      eventAt: idem.eventAt,
       strategy: { strategyKey: 'RFQ', stepKey: 'COUNTERED' },
     },
     payload,
