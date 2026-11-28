@@ -546,7 +546,7 @@ export interface AddedServiceCollaborator extends ServiceCollaborator {
 
 /**
  * POST /services/:serviceId/collaborators with `{ collaboratorTenantKey }`.
- * OpenAPI: https://api.logicheroes.network/openapi (`info.version` 0.1.270).
+ * OpenAPI: https://api.logicheroes.network/openapi (`info.version` 0.1.348).
  */
 export async function addServiceCollaborator(
   config: Config,
@@ -569,7 +569,7 @@ export async function addServiceCollaborator(
 // Assets: declare once, bind to a service manifest
 // ---------------------------------------------------------------------------
 //
-// OpenAPI: https://api.logicheroes.network/openapi (`info.version` 0.1.282).
+// OpenAPI: https://api.logicheroes.network/openapi (`info.version` 0.1.348).
 //   GET  /assets/{ref_id}                 look up by any external reference
 //   POST /assets                          { type, name, externalRef: { refType, refId } }
 //                                         200 = existing asset returned, 201 = created
@@ -579,7 +579,7 @@ export async function addServiceCollaborator(
 // None of these is deprecated. POST /services/{id}/assets (cargo-only binding)
 // is not used because it cannot express the document role.
 
-/** `externalRef.refType` values accepted by POST /assets (OpenAPI 0.1.282). */
+/** `externalRef.refType` values accepted by POST /assets (OpenAPI 0.1.348). */
 export const ASSET_REF_TYPES = [
   'container_number', 'plate_number', 'imo', 'mmsi', 'plane_number', 'air_waybill',
   'barcode', 'qr_code', 'custom_ref', 'document_number', 'booking_number',

@@ -36,10 +36,10 @@ The same steps are available to scripts as `declareAsset`, `getServiceManifest`,
 
 ## Representing a document such as a purchase order
 
-The documented API (OpenAPI 0.1.282) has exactly two places that say what an asset is:
+The documented API (OpenAPI 0.1.348) has exactly two places that say what an asset is:
 
 - **Asset type.** `POST /assets` `type` is "an asset-type code from GET /api/catalog/asset-types". A catalog entry is `{ code, name, description }`, so no field marks a type as documental or physical. For a PO, use `purchase_order` ("Purchase Order"). `GET /catalog/reference-types?asset_type=purchase_order` lists `purchase_order_number` for it, and `GET /catalog/asset-subtypes?asset_type=purchase_order` lists none.
-- **Manifest role.** `POST /services/{id}/assets/manifest` `entries[].role` is an enum: `cargo | transport | document`. It is the only documented way to say that an asset is a document on a service. Bind a PO with `role: document`.
+- **Manifest role.** `POST /services/{id}/assets/manifest` `entries[].role` is an enum: `cargo | transport | document`. It is the only documented way to say that an asset is a document on a service. Bind a PO with `role: document`. A manually closed service refuses an asset it does not already hold with `409 SERVICE_CLOSED`; see `services.md`.
 
 Do not bind a document with `POST /services/{id}/assets` (`cargoAssetIds`). That endpoint "binds one or more cargo assets to a service: each asset joins the service as cargo". Do not derive cargo, pallets, or packages from a PO's line items. Add cargo and container assets when they are actually known.
 
@@ -61,4 +61,4 @@ Bind right after the service is created, before the first event on it. When the 
 - `POST /journeys/{id}/assets` binds an asset to a journey trip, not to a service.
 - `POST /journeys/{journeyId}/services` is deprecated; services are created with `POST /services`.
 
-Reference: OpenAPI `info.version` 0.1.282 at `https://api.logicheroes.network/openapi`, documented at `https://api.logicheroes.network/docs#tag/assets`.
+Reference: OpenAPI `info.version` 0.1.348 (re-checked for this release; nothing above changed) at `https://api.logicheroes.network/openapi`, documented at `https://api.logicheroes.network/docs#tag/assets`.

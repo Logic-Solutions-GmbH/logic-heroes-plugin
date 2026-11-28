@@ -35,6 +35,10 @@ If the peer already exists, do not rerun initialization or overwrite it. Follow 
 4. Leave `API_URL` as `https://api.logicheroes.network/api` unless you run Heroes locally (`http://localhost:3401/api`).
 5. Do not commit `self/.env`. Ask the agent to continue once the key is saved.
 
+## Version and changes
+
+The current release is **1.1.0**, written against Heroes API 0.1.348. What changed since 1.0.0 is in [`CHANGELOG.md`](../../CHANGELOG.md). `references/api-contract.md` lists the API-key permissions each tool needs, which is the first thing to check on a 403.
+
 ## Repository structure
 
 ```text
@@ -113,7 +117,7 @@ claude plugin details heroes-agent@logic-heroes
 ```
 
 The marketplace list must show `logic-heroes`. The plugin list must show
-`heroes-agent@logic-heroes` version `1.0.0` as installed and enabled. Plugin details must show
+`heroes-agent@logic-heroes` version `1.1.0` as installed and enabled. Plugin details must show
 one skill and zero agents, hooks, MCP servers, and LSP servers.
 
 Start a new session and invoke `/heroes-agent:heroes-agent` to verify discovery. A disposable
