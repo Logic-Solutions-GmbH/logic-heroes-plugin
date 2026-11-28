@@ -28,3 +28,20 @@ Use the promise to separate easily confused services:
 When this peer creates a service, never choose a key that encodes direction, transport mode, or FCL/LCL, even when `GET /catalog/services` still lists that legacy key. If the right kind of work has no catalog template, stop and tell the human. Never substitute a legacy key: service keys cannot be changed after creation, and existing legacy services are not migrated.
 
 These selection rules apply only to services this peer creates. Accept and answer a request or handshake from another peer whatever service key it already carries. Logic TMS still sends legacy keys such as `pre_carriage_ltl`, `ltl_pickup_origin`, and `ltl_pickup_destination`, as well as canonical keys such as `warehouse_handling`, to partner peers such as Leschaco. Do not refuse an incoming interaction because its key is legacy.
+
+## Service lifecycle
+
+A shipment service is `open`, `completed`, or `closed`. `service-status.ts` prints the `Lifecycle` section from `GET /services/{id}`:
+
+- `completed`: Heroes ended it automatically, with `endReason` `last_milestone` (the last milestone of every relevant asset has an actual) or `child_services` (every child service has ended).
+- `closed`: its **assigner** ended it (`endReason: assigner`, `endedByTenantId` is the assigner).
+- A reusable OFFER service has `lifecycle: null`. It follows its quote and acceptance strategy and is outside this lifecycle.
+
+A closed service refuses new scope: attaching an asset, linking a child service, and starting a HANDSHAKE all answer `409 SERVICE_CLOSED`, and the tools explain it instead of retrying. Tracking, trips, and billing coverage keep their own lifecycles.
+
+| Tool | Who | Effect |
+| --- | --- | --- |
+| `close-service.ts <service-id> [--json]` | assigner only | open -> closed. Writes one service event and notifies every subscribed participant. |
+| `reopen-service.ts <service-id> [--json]` | assigner only | completed/closed -> open. Refused with `409 SERVICE_COMPLETION_CONDITION_HOLDS` while the automatic completion rule still holds. The error lists the evidence milestones or child services; removing them is the assigner's decision. |
+
+Both are idempotent in Heroes: a repeat writes nothing and returns `statusChanged: false`, so rerunning after a lost response is safe. Anyone but the assigner gets `403 SERVICE_CAPABILITY_DENIED`; run `service-capabilities.ts <service-id>` first to see `CLOSE_SERVICE`/`REOPEN_SERVICE`. Ask the human before closing or reopening: both notify counterparties.
