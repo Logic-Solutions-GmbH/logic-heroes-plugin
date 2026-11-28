@@ -74,7 +74,7 @@ Read `references/assets.md` for the endpoints, roles, and guards.
 - Provider peer: inspect the request and map it to Heroes offer facts. Run `find-rate.ts` with the request's `--service-key`, locations, date, asset, participant, strategy, and `--carriage <json-file>` facts that the rule requires. Accept the request's existing key even when it is legacy. Exit `0` means exactly one complete, approved, current, valid rule applies. Exit `3` means no automatic result; no match, missing facts, or ambiguity requires human judgment. Exit `4` means invalid query or catalog data. Exit `2` means the rate index or Heroes catalog is missing. JSON returns at most 20 compact candidate summaries; check `candidateTotal` and `candidatesTruncated`. Never choose the cheapest candidate. Ask for pricing judgment for every nonzero result or below-rate counter. Stage one quote file and run `quote-request.ts <service-id> <quote-folder> --provider-ref <ref>`.
 - Price travels in the attached quote or inline counter message, not a Heroes price field.
 
-Read `references/rfq.md` and `references/rate-book.md` before moving an RFQ.
+End an RFQ only after the human decides to: the provider uses `end-quotation.ts <service-id> --step reject|withdraw`, the requester `--step cancel`. Read `references/rfq.md` and `references/rate-book.md` before moving an RFQ.
 
 ## Compose an OFFER from a held quote
 
