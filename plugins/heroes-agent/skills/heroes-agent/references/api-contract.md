@@ -32,3 +32,12 @@ The bundled move tools `quote-request.ts`, `counter-quotation.ts`, `accept-quota
 - `--event-at` is required with a key, because the body is hashed and `eventAt` is part of it. Pick it once, for example `2026-11-28T09:30:00Z`, and repeat both flags exactly on a rerun. A different timestamp is a different body and gets 409 `IDEMPOTENCY_CONFLICT`.
 - On a replay the tool says so (`replayed`) and does **not** repeat a multipart upload: the first run may or may not have finished it. Check `service-status.ts` for the event, and run `upload-attachment.ts <event-id> <folder>` if its attachment is missing. Small inline text payloads travel inside the event and need no follow-up.
 - Tools that create a journey or service first (`request-quotation.ts`, `create-shipment.ts`, `compose-offer.ts`) do not take a key; their recovery is `--journey-id` as documented in the README.
+
+## Paged lists
+
+List endpoints serve at most 500 rows per page (`LIST_PAGE_MAX`) and report the page in `pagination` (`limit`, `offset`, `total`, `nextOffset`): in `meta.pagination` for bare-array lists such as `GET /services/{id}/events`, and in `data.pagination` for object lists such as `GET /services`. Today Heroes still answers a request without `limit` in full; a later release enforces the cap, at which point an unpaged read would silently return only the first page. `apiList()` in `lib.ts` therefore always sends `limit=500&offset=N` and follows `nextOffset` until it is null. `service-status.ts` and `watch-service.ts` read events this way, so a service with more than 500 events is read completely.
+
+- A response with no pagination at all is taken as the whole list (an endpoint that does not page).
+- A `nextOffset` that does not advance is an error, never a loop. A hard stop applies at 1000 pages.
+- `GET /services/requests` (used by `list-requests.ts`) is not paged by Heroes, so that tool is unchanged. Per-event attachment lists and `GET /services/{id}/strategies` are not paged either.
+- A caller that needs a reduced page can still use `api()` with its own `limit`/`offset` query.

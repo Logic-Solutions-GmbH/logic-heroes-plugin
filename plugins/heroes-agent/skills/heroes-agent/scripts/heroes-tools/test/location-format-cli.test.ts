@@ -64,7 +64,7 @@ async function withContractServer(
       return send(200, { success: true, data: canonicalService });
     }
     if (request.url === `/api/services/${SERVICE}/strategies`) return send(200, { data: [] });
-    if (request.url === `/api/services/${SERVICE}/events`) return send(200, { data: [] });
+    if (request.url === `/api/services/${SERVICE}/events?limit=500&offset=0`) return send(200, { data: [] });
     if (request.url === `/api/services/${SERVICE}/assets/manifest`) return send(200, { data: { entries: [] } });
     if (request.url === '/api/catalog/asset-types') {
       return send(200, { data: { asset_types: [{ code: 'purchase_order', name: 'Purchase Order' }] } });

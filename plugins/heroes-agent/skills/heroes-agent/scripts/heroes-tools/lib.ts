@@ -357,7 +357,7 @@ function buildApiError(res: Response, text: string, json: any, prefix = ''): Api
 async function requestJson<T>(
   config: Config,
   opts: ApiOptions,
-): Promise<{ status: number; data: T; headers: Headers }> {
+): Promise<{ status: number; data: T; headers: Headers; envelopeMeta?: any }> {
   if (opts.idempotencyKey !== undefined) {
     if (opts.method !== 'POST') throw new Error('An Idempotency-Key only applies to POST requests.');
     assertIdempotencyKey(opts.idempotencyKey);
@@ -388,13 +388,78 @@ async function requestJson<T>(
 
   if (!res.ok) throw buildApiError(res, text, json);
 
-  return { status: res.status, data: (json?.data ?? json) as T, headers: res.headers };
+  return {
+    status: res.status,
+    data: (json?.data ?? json) as T,
+    headers: res.headers,
+    envelopeMeta: json?.meta,
+  };
 }
 
 /** Call a JSON endpoint and return the unwrapped `data` field. */
 export async function api<T = any>(config: Config, opts: ApiOptions): Promise<T> {
   const { data } = await requestJson<T>(config, opts);
   return data;
+}
+
+/** `pagination` as Heroes reports it on every list response (apps/api `lib/pagination.ts`). */
+export interface ListPagination {
+  limit: number | null;
+  offset: number;
+  total: number;
+  nextOffset: number | null;
+}
+
+/** Largest page Heroes serves (`LIST_PAGE_MAX`); a larger `limit` is a 400 once paging is enforced. */
+export const LIST_PAGE_SIZE = 500;
+/** Safety stop: 1000 pages of 500 is 500k rows, far past anything a service holds. */
+export const MAX_LIST_PAGES = 1000;
+
+/**
+ * Read a whole list, following `pagination.nextOffset` page by page.
+ *
+ * Heroes serves list endpoints in pages of at most 500 rows, and a later API release will stop answering an
+ * unpaged request in full, so a plain `api()` read would silently return only the first page. The page is
+ * reported in `meta.pagination` when `data` is a bare array (events, milestones) and in `data.pagination` when
+ * `data` is an object (services); set `itemsKey` for the latter. A response with no pagination at all (an
+ * endpoint that does not page, or `list-paging` still observed and the parameters ignored) is the whole list.
+ * Throws rather than loop if the server does not advance the offset.
+ */
+export async function apiList<T = any>(
+  config: Config,
+  opts: { path: string; apiKey: string; query?: Record<string, string | undefined>; headers?: Record<string, string>; itemsKey?: string },
+): Promise<{ items: T[]; pages: number; total?: number }> {
+  const items: T[] = [];
+  let offset = 0;
+  let pages = 0;
+  let total: number | undefined;
+  for (;;) {
+    const { data, envelopeMeta } = await requestJson<any>(config, {
+      method: 'GET',
+      path: opts.path,
+      apiKey: opts.apiKey,
+      headers: opts.headers,
+      query: { ...(opts.query ?? {}), limit: String(LIST_PAGE_SIZE), offset: String(offset) },
+    });
+    pages++;
+    const rows = opts.itemsKey ? data?.[opts.itemsKey] : data;
+    if (!Array.isArray(rows)) {
+      throw new Error(`Unexpected response from ${opts.path}: expected a list${opts.itemsKey ? ` under "${opts.itemsKey}"` : ''}.`);
+    }
+    items.push(...(rows as T[]));
+    const pagination: Partial<ListPagination> | undefined = envelopeMeta?.pagination ?? data?.pagination;
+    if (typeof pagination?.total === 'number') total = pagination.total;
+    const next = pagination?.nextOffset;
+    if (next === null || next === undefined) break;
+    if (typeof next !== 'number' || !Number.isInteger(next) || next <= offset) {
+      throw new Error(`${opts.path} reported nextOffset ${String(next)} after offset ${offset}; stopping instead of looping. Nothing was lost: re-run, or report this to Heroes.`);
+    }
+    if (pages >= MAX_LIST_PAGES) {
+      throw new Error(`${opts.path} has more than ${MAX_LIST_PAGES} pages; stopping.`);
+    }
+    offset = next;
+  }
+  return { items, pages, total };
 }
 
 /** Like `api`, but also returns what the response headers say (credits charged, idempotent replay). */
@@ -970,12 +1035,11 @@ export async function fetchSnapshot(
     completedAt: i.completedAt,
   }));
 
-  const eventsRaw = await api<any>(config, {
-    method: 'GET',
+  const { items: eventsRaw } = await apiList<any>(config, {
     path: `/services/${serviceId}/events`,
     apiKey,
   });
-  const events: ServiceEvent[] = (Array.isArray(eventsRaw) ? eventsRaw : []).map((e) => ({
+  const events: ServiceEvent[] = eventsRaw.map((e) => ({
     id: e.id,
     name: e.name,
     source: e.source,
