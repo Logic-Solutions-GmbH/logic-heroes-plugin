@@ -891,6 +891,38 @@ export interface EventBody {
   payloadMeta?: { contentType?: string; filename?: string; ext?: string };
 }
 
+/**
+ * The `payload`/`payloadMeta` body fields when a payload rides inline on the event: small text (up to 8 KB),
+ * JSON or XML. Anything larger or binary returns undefined and is uploaded afterwards as a multipart attachment.
+ */
+export function inlinePayloadFields(
+  payload: Payload,
+): { payload: string; payloadMeta: { contentType: string; filename: string; ext: string } } | undefined {
+  if (!isTextLike(payload.contentType)) return undefined;
+  const text = payload.data.toString('utf8');
+  if (text.length > INLINE_LIMIT) return undefined;
+  return {
+    payload: text,
+    payloadMeta: { contentType: payload.contentType, filename: payload.filename, ext: payload.ext },
+  };
+}
+
+/** Print the credits line and idempotent-replay notice from a write's response headers, when present. */
+function reportMeta(meta: ResponseMeta, what: string): void {
+  const credits = formatCredits(meta);
+  if (credits) kv('credits', credits);
+  if (meta.replayed) {
+    kv('replayed', `Heroes returned the ${what} already recorded under this Idempotency-Key; nothing new was written`);
+  }
+}
+
+function replaySkippedUploadNotice(eventId: unknown): string {
+  return (
+    `  The attachment upload was NOT repeated. Check service-status.ts for event ${eventId}; if its attachment is ` +
+    'missing, run upload-attachment.ts for that event.'
+  );
+}
+
 export interface CreatedEvent {
   event: any;
   /** `skipped-replay`: Heroes replayed an earlier event for this Idempotency-Key, so the upload was not repeated. */
@@ -927,19 +959,9 @@ export async function createEventWithAttachment(
   };
 
   const { payload } = args;
-  const inline =
-    !!payload &&
-    isTextLike(payload.contentType) &&
-    payload.data.toString('utf8').length <= INLINE_LIMIT;
-
-  if (payload && inline) {
-    body.payload = payload.data.toString('utf8');
-    body.payloadMeta = {
-      contentType: payload.contentType,
-      filename: payload.filename,
-      ext: payload.ext,
-    };
-  }
+  const inlineFields = payload ? inlinePayloadFields(payload) : undefined;
+  const inline = inlineFields !== undefined;
+  if (inlineFields) Object.assign(body, inlineFields);
 
   const { data: event, meta } = await apiWithMeta<any>(config, {
     method: 'POST',
@@ -949,18 +971,11 @@ export async function createEventWithAttachment(
     idempotencyKey: args.idempotencyKey,
   });
 
-  const credits = formatCredits(meta);
-  if (credits) kv('credits', credits);
-  if (meta.replayed) {
-    kv('replayed', 'Heroes returned the event already recorded under this Idempotency-Key; nothing new was written');
-  }
+  reportMeta(meta, 'event');
 
   if (payload && !inline) {
     if (meta.replayed) {
-      console.log(
-        `  The attachment upload was NOT repeated. Check service-status.ts for event ${event.id}; if its attachment is ` +
-          'missing, run upload-attachment.ts for that event.',
-      );
+      console.log(replaySkippedUploadNotice(event.id));
       return { event, attachmentMode: 'skipped-replay', meta };
     }
     await uploadAttachment(config, args.apiKey, event.id, payload);
@@ -1549,4 +1564,109 @@ export async function resolveRfqEnd(
     );
   }
   return { ...move, fromStepKey };
+}
+
+// ---------------------------------------------------------------------------
+// Atomic shipment creation (journey + service + opening strategy in one call)
+// ---------------------------------------------------------------------------
+
+/** Strategies `POST /journeys/arrange-shipment` can open (logic-heroes `ARRANGE_SHIPMENT_STRATEGY_KEYS`). */
+export const ARRANGE_SHIPMENT_STRATEGIES = ['HANDSHAKE', 'DIRECT_ASSIGNMENT'] as const;
+export type ArrangeShipmentStrategy = (typeof ARRANGE_SHIPMENT_STRATEGIES)[number];
+
+export interface ArrangedShipment {
+  journeyId: string;
+  serviceId: string;
+  strategyKey: string;
+  stepKey: string;
+  strategyInstanceId: string;
+  eventId: number;
+  /** The company named in the request: the assignee on a forward request, the assigner on a reverse one. */
+  targetTenantKey: string;
+}
+
+/**
+ * Create a SHIPMENT journey, one service, and open HANDSHAKE or DIRECT_ASSIGNMENT on it, in one transaction.
+ * Source: logic-heroes `apps/api/src/modules/journeys/routes/arrange-shipment.ts`. If any part is refused,
+ * nothing is created and nothing is charged; the refusal carries `details.part` (journey | service | strategy).
+ *
+ * `role: 'assignee'` is a reverse request: the caller does the service and the target, as assigner, confirms.
+ * `eventAt` is sent only when given, so a rerun with the same `idempotencyKey` has the same body and Heroes
+ * replays the original 201. Only text up to 8 KB rides inline; anything else is uploaded after creation, and
+ * that upload is skipped on a replay.
+ */
+export async function arrangeShipment(
+  config: Config,
+  args: {
+    apiKey: string;
+    serviceKey: string;
+    carriage?: Record<string, unknown>;
+    strategyKey: ArrangeShipmentStrategy;
+    targetTenantKey: string;
+    role?: 'assigner' | 'assignee';
+    name: string;
+    loCode?: string;
+    eventAt?: string;
+    payload?: Payload;
+    idempotencyKey?: string;
+  },
+): Promise<{ result: ArrangedShipment; meta: ResponseMeta; attachmentMode: CreatedEvent['attachmentMode'] }> {
+  const inlineFields = args.payload ? inlinePayloadFields(args.payload) : undefined;
+  const body = {
+    service: { serviceKey: args.serviceKey, ...(args.carriage ? { carriage: args.carriage } : {}) },
+    strategy: {
+      strategyKey: args.strategyKey,
+      targetTenantKey: args.targetTenantKey,
+      ...(args.role ? { role: args.role } : {}),
+      name: args.name,
+      ...(args.loCode ? { loCode: args.loCode } : {}),
+      ...(args.eventAt ? { eventAt: args.eventAt } : {}),
+      ...(inlineFields ?? {}),
+    },
+  };
+
+  let response: { data: ArrangedShipment; meta: ResponseMeta };
+  try {
+    response = await apiWithMeta<ArrangedShipment>(config, {
+      method: 'POST',
+      path: '/journeys/arrange-shipment',
+      apiKey: args.apiKey,
+      body,
+      idempotencyKey: args.idempotencyKey,
+    });
+  } catch (error) {
+    const part = refusedPart(error);
+    if (error instanceof ApiError && part) {
+      throw new ApiError(
+        error.status,
+        `${error.message}\n  Refused at the ${part} part. The arrangement is atomic: no journey, service or event was ` +
+          'created and nothing was charged.',
+        error.body,
+        error.retryAfterSeconds,
+      );
+    }
+    throw error;
+  }
+  const { data: result, meta } = response;
+  reportMeta(meta, 'shipment');
+
+  let attachmentMode: CreatedEvent['attachmentMode'] = args.payload ? 'inline' : 'none';
+  if (args.payload && !inlineFields) {
+    if (meta.replayed) {
+      console.log(replaySkippedUploadNotice(result.eventId));
+      attachmentMode = 'skipped-replay';
+    } else {
+      await uploadAttachment(config, args.apiKey, result.eventId, args.payload);
+      attachmentMode = 'multipart';
+    }
+  }
+  return { result, meta, attachmentMode };
+}
+
+/** The `details.part` an arrange-shipment refusal names, when it does. */
+export function refusedPart(error: unknown): 'journey' | 'service' | 'strategy' | undefined {
+  if (!(error instanceof ApiError) || !error.body || typeof error.body !== 'object') return undefined;
+  const body = error.body as any;
+  const part = body?.error?.details?.part ?? body?.details?.part;
+  return part === 'journey' || part === 'service' || part === 'strategy' ? part : undefined;
 }
