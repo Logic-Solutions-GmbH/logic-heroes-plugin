@@ -35,6 +35,7 @@ import {
   flagValues,
   requireApiKey,
   api,
+  LOCATION_FORMAT_HEADERS,
   parseAssetSpec,
   declareAsset,
   linkServiceAssets,
@@ -72,7 +73,12 @@ run(async (config) => {
   const apiKey = requireApiKey(config);
 
   // Guard the target before any write.
-  const service = await api<any>(config, { method: 'GET', path: `/services/${serviceId}`, apiKey });
+  const service = await api<any>(config, {
+    method: 'GET',
+    path: `/services/${serviceId}`,
+    apiKey,
+    headers: LOCATION_FORMAT_HEADERS,
+  });
   const assignee = (service?.participants ?? []).find((p: any) => p?.role === 'assignee')?.tenantKey;
   if (expectAssignee && assignee !== expectAssignee) {
     throw new Error(

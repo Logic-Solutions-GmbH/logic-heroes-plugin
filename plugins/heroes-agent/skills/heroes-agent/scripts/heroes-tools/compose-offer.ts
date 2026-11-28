@@ -41,6 +41,7 @@ import {
   requireApiKey,
   api,
   ApiError,
+  LOCATION_FORMAT_HEADERS,
   readPayloadFolder,
   uploadAttachment,
   heading,
@@ -710,6 +711,7 @@ async function compose(config: Config): Promise<void> {
       method: 'GET',
       path: `/journeys/${encodeURIComponent(journeyId)}/services`,
       apiKey,
+      headers: LOCATION_FORMAT_HEADERS,
     });
     const existing = Array.isArray(existingRaw)
       ? existingRaw
