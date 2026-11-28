@@ -8,7 +8,13 @@
  *
  * Usage:
  *   npx tsx compose-offer.ts <offer-spec.json> [--attach <payload-folder>] \
- *       [--journey-id <id>] [--dry-run] [--json]
+ *       [--journey-id <id>] [--dry-run] [--json] \
+ *       [--atomic [--idempotency-key <key>]]
+ *
+ * --atomic files the journey, its services and their relationships with ONE call
+ * (`POST /journeys/arrange-offer`) instead of `POST /journeys` plus one `POST /services` each: if any
+ * part is refused, nothing is created and nothing is charged. The quote step stays its own call, because
+ * its `offer_charges` payload names the services' new ids. See references/offer.md.
  *
  * Exit codes. Every one of them says what remains in Heroes, because that is the
  * only thing the caller has to act on:
@@ -38,6 +44,8 @@ import {
   run,
   parseArgs,
   flagString,
+  assertIdempotencyKey,
+  MAX_IDEMPOTENCY_KEY_LENGTH,
   requireApiKey,
   api,
   ApiError,
@@ -442,6 +450,29 @@ export function serviceCreateBody(
   };
 }
 
+/** Most services one `POST /journeys/arrange-offer` takes (logic-heroes `MAX_ARRANGE_OFFER_SERVICES`). */
+export const MAX_ARRANGE_OFFER_SERVICES = 50;
+
+/** The quote step of an atomic run is its own call; its key is the caller's key plus this suffix. */
+export const ADVANCE_KEY_SUFFIX = ':advance';
+
+/**
+ * The `POST /journeys/arrange-offer` body: every service exactly as `POST /services` takes it (minus the
+ * journey, which the call creates), with the spec's `rowId` as the caller's own `instanceKey`, echoed back
+ * with the created service id. Built from `serviceCreateBody`, so both paths send one service shape.
+ */
+export function arrangeOfferBody(
+  spec: OfferSpec,
+  issuerTenantKey: string,
+): { services: Record<string, unknown>[] } {
+  return {
+    services: spec.services.map((service) => {
+      const { journeyId: _journeyId, ...fields } = serviceCreateBody(spec, service, '', issuerTenantKey);
+      return { instanceKey: service.rowId, ...fields };
+    }),
+  };
+}
+
 export function offerChargesPayload(
   spec: OfferSpec,
   journeyId: string,
@@ -516,6 +547,8 @@ async function compose(config: Config): Promise<void> {
   const existingJourneyId = flagString(flags, 'journey-id');
   const dryRun = flags['dry-run'] === true;
   const jsonOnly = flags.json === true;
+  const atomic = flags.atomic === true;
+  const keyFlag = flagString(flags, 'idempotency-key');
 
   if ('journey-id' in flags && !existingJourneyId?.trim()) {
     throw new Error('--journey-id requires a value');
@@ -526,8 +559,31 @@ async function compose(config: Config): Promise<void> {
   if (!specPath) {
     throw new Error(
       'Usage: npx tsx compose-offer.ts <offer-spec.json> [--attach <payload-folder>] ' +
-        '[--journey-id <id>] [--dry-run] [--json]',
+        '[--journey-id <id>] [--dry-run] [--json] [--atomic [--idempotency-key <key>]]',
     );
+  }
+  if ('atomic' in flags && !atomic) throw new Error('--atomic takes no value. Nothing was sent.');
+  if ('idempotency-key' in flags && !atomic) {
+    throw new Error('--idempotency-key needs --atomic (the one-call arrangement). Nothing was sent.');
+  }
+  if (atomic && existingJourneyId) {
+    throw new Error(
+      '--atomic cannot be combined with --journey-id: an atomic call creates nothing when it is refused, ' +
+        'so there is no journey to resume. Nothing was sent.',
+    );
+  }
+  if ('idempotency-key' in flags && keyFlag === undefined) {
+    throw new Error('--idempotency-key needs a value. Nothing was sent.');
+  }
+  const idempotencyKey = keyFlag === undefined ? undefined : assertIdempotencyKey(keyFlag);
+  if (idempotencyKey && idempotencyKey.length + ADVANCE_KEY_SUFFIX.length > MAX_IDEMPOTENCY_KEY_LENGTH) {
+    throw new Error(
+      `--idempotency-key may be at most ${MAX_IDEMPOTENCY_KEY_LENGTH - ADVANCE_KEY_SUFFIX.length} characters here: ` +
+        `the quote step sends it with "${ADVANCE_KEY_SUFFIX}" appended. Nothing was sent.`,
+    );
+  }
+  if (atomic && !dryRun) {
+    throw new Error('--atomic only previews for now: add --dry-run. Nothing was sent.');
   }
 
   const say = (label: string, value: unknown) => {
@@ -540,6 +596,15 @@ async function compose(config: Config): Promise<void> {
   const parsed = readSpec(specPath);
   if (!parsed.spec) refuse(4, 'invalid_spec', { issues: parsed.issues });
   const spec = parsed.spec as OfferSpec;
+  if (atomic && spec.services.length > MAX_ARRANGE_OFFER_SERVICES) {
+    refuse(4, 'too_many_services_for_atomic', {
+      services: spec.services.length,
+      max: MAX_ARRANGE_OFFER_SERVICES,
+      detail:
+        `POST /journeys/arrange-offer takes at most ${MAX_ARRANGE_OFFER_SERVICES} services. Split the quote ` +
+        'into several offers, or file it without --atomic.',
+    });
+  }
 
   const apiKey = requireApiKey(config);
   // Read the staged document up front: a missing or ambiguous payload folder must
@@ -632,6 +697,34 @@ async function compose(config: Config): Promise<void> {
     const serviceIdByRowId = Object.fromEntries(
       spec.services.map((service) => [service.rowId, `<service-id:${service.rowId}>`]),
     );
+    if (atomic) {
+      console.log(
+        JSON.stringify(
+          {
+            status: 'dry-run',
+            mode: 'arrange-offer',
+            arrangeOffer: {
+              method: 'POST',
+              path: '/journeys/arrange-offer',
+              ...(idempotencyKey ? { idempotencyKey } : {}),
+              body: arrangeOfferBody(spec, issuerTenantKey!),
+            },
+            advance: {
+              method: 'POST',
+              path: `/journeys/${previewJourneyId}/strategy/advance`,
+              ...(idempotencyKey ? { idempotencyKey: `${idempotencyKey}${ADVANCE_KEY_SUFFIX}` } : {}),
+              body: advanceBody(spec, previewJourneyId, issuerTenantKey!, serviceIdByRowId),
+            },
+            attachment: payload
+              ? { method: 'POST', path: '/events/attachments', filename: payload.filename }
+              : null,
+          },
+          null,
+          2,
+        ),
+      );
+      return;
+    }
     console.log(
       JSON.stringify(
         {
