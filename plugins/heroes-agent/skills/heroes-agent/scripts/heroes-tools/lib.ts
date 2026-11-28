@@ -1120,3 +1120,77 @@ export function heading(text: string): void {
 export function kv(label: string, value: unknown): void {
   console.log(`  ${label.padEnd(16)} ${value}`);
 }
+
+// ---------------------------------------------------------------------------
+// Ending an RFQ (reject / cancel / withdraw)
+// ---------------------------------------------------------------------------
+
+export type RfqEnd = 'reject' | 'cancel' | 'withdraw';
+
+export interface RfqEndMove {
+  stepKey: 'REJECTED' | 'CANCELLED' | 'WITHDRAWN';
+  /** Who Heroes lets record this step. Enforced server-side; shown so a refusal is understandable. */
+  actor: 'provider' | 'requester';
+  /** The RFQ steps this ending is legal from. */
+  from: readonly string[];
+}
+
+/**
+ * The tenant-recordable RFQ endings. Mirrors the RFQ transitions in logic-heroes
+ * `packages/services/src/journeys/strategies/registry.ts` and the actor rule in
+ * `packages/services/src/journeys/services/events.service.ts` (`STRATEGY_EVENT_POLICIES.RFQ.pickActor`:
+ * the provider records QUOTED / WITHDRAWN / REJECTED, the requester COUNTERED / ACCEPTED / CANCELLED).
+ * EXPIRED is system-only (`isBlockedTenantStep`) and is deliberately absent.
+ */
+export const RFQ_END_MOVES: Readonly<Record<RfqEnd, RfqEndMove>> = {
+  reject: { stepKey: 'REJECTED', actor: 'provider', from: ['REQUESTED', 'QUOTED', 'COUNTERED'] },
+  cancel: { stepKey: 'CANCELLED', actor: 'requester', from: ['REQUESTED', 'QUOTED', 'COUNTERED'] },
+  withdraw: { stepKey: 'WITHDRAWN', actor: 'provider', from: ['QUOTED', 'COUNTERED'] },
+};
+
+/**
+ * Read the service's open RFQ instance and check the ending is reachable from its current step.
+ * Fails before any write when no RFQ is open, more than one instance is open, or the RFQ is at a step
+ * the ending cannot be recorded from.
+ */
+export async function resolveRfqEnd(
+  config: Config,
+  args: { serviceId: string; apiKey: string; end: RfqEnd },
+): Promise<RfqEndMove & { fromStepKey: string }> {
+  const move = RFQ_END_MOVES[args.end];
+  const raw = await api<any>(config, {
+    method: 'GET',
+    path: `/services/${args.serviceId}/strategies`,
+    apiKey: args.apiKey,
+  });
+  const list: any[] = Array.isArray(raw) ? raw : (raw?.instances ?? []);
+  const open = list.filter((i) => i && (i.completedAt === null || i.completedAt === undefined));
+  const describe = (i: any) => `${i.strategyKey ?? '?'}/${i.currentStepKey ?? i.stepKey ?? '?'}`;
+
+  if (open.length === 0) {
+    throw new Error(
+      `Service ${args.serviceId} has no open strategy instance to ${args.end}. Run service-status.ts to see its history.`,
+    );
+  }
+  if (open.length > 1) {
+    throw new Error(
+      `Service ${args.serviceId} has ${open.length} open strategy instances (${open.map(describe).join(', ')}); ` +
+        'Heroes allows one. Run service-status.ts and stop.',
+    );
+  }
+  const instance = open[0];
+  if (instance.strategyKey !== 'RFQ') {
+    throw new Error(
+      `Service ${args.serviceId} has an open ${describe(instance)} instance, not an RFQ. ` +
+        'Use accept-strategy.ts / reject-strategy.ts for HANDSHAKE, DIRECT_ASSIGNMENT and DIRECT_QUOTE. Nothing was sent.',
+    );
+  }
+  const fromStepKey = String(instance.currentStepKey ?? instance.stepKey ?? '');
+  if (!move.from.includes(fromStepKey)) {
+    throw new Error(
+      `RFQ on service ${args.serviceId} is at ${fromStepKey}; ${args.end} (${move.stepKey}) is legal only from ` +
+        `${move.from.join(', ')}. Nothing was sent.`,
+    );
+  }
+  return { ...move, fromStepKey };
+}
