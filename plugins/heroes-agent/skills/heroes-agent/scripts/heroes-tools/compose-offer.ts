@@ -8,7 +8,15 @@
  *
  * Usage:
  *   npx tsx compose-offer.ts <offer-spec.json> [--attach <payload-folder>] \
- *       [--journey-id <id>] [--dry-run] [--json]
+ *       [--journey-id <id>] [--dry-run] [--json] \
+ *       [--atomic [--idempotency-key <key>]]
+ *
+ * --atomic files the journey and its services with ONE call (`POST /journeys/arrange-offer`) instead of
+ * `POST /journeys` plus one `POST /services` each: if any part is refused, nothing is created and nothing
+ * is charged. The quote step stays its own call, because its `offer_charges` payload names the services'
+ * new ids. With --idempotency-key, a lost response is safe to rerun: Heroes replays what it already did.
+ * Exit codes are the ones below; --atomic never exits 6 or 9 with something left to release for a
+ * refused arrangement, because a refused arrangement leaves nothing. See references/offer.md.
  *
  * Exit codes. Every one of them says what remains in Heroes, because that is the
  * only thing the caller has to act on:
@@ -38,8 +46,16 @@ import {
   run,
   parseArgs,
   flagString,
+  assertIdempotencyKey,
+  MAX_IDEMPOTENCY_KEY_LENGTH,
   requireApiKey,
   api,
+  apiWithMeta,
+  apiErrorCode,
+  arrangeOffer,
+  refusedPart,
+  refusedIndex,
+  reportMeta,
   ApiError,
   LOCATION_FORMAT_HEADERS,
   readPayloadFolder,
@@ -442,6 +458,29 @@ export function serviceCreateBody(
   };
 }
 
+/** Most services one `POST /journeys/arrange-offer` takes (logic-heroes `MAX_ARRANGE_OFFER_SERVICES`). */
+export const MAX_ARRANGE_OFFER_SERVICES = 50;
+
+/** The quote step of an atomic run is its own call; its key is the caller's key plus this suffix. */
+export const ADVANCE_KEY_SUFFIX = ':advance';
+
+/**
+ * The `POST /journeys/arrange-offer` body: every service exactly as `POST /services` takes it (minus the
+ * journey, which the call creates), with the spec's `rowId` as the caller's own `instanceKey`, echoed back
+ * with the created service id. Built from `serviceCreateBody`, so both paths send one service shape.
+ */
+export function arrangeOfferBody(
+  spec: OfferSpec,
+  issuerTenantKey: string,
+): { services: Record<string, unknown>[] } {
+  return {
+    services: spec.services.map((service) => {
+      const { journeyId: _journeyId, ...fields } = serviceCreateBody(spec, service, '', issuerTenantKey);
+      return { instanceKey: service.rowId, ...fields };
+    }),
+  };
+}
+
 export function offerChargesPayload(
   spec: OfferSpec,
   journeyId: string,
@@ -516,6 +555,8 @@ async function compose(config: Config): Promise<void> {
   const existingJourneyId = flagString(flags, 'journey-id');
   const dryRun = flags['dry-run'] === true;
   const jsonOnly = flags.json === true;
+  const atomic = flags.atomic === true;
+  const keyFlag = flagString(flags, 'idempotency-key');
 
   if ('journey-id' in flags && !existingJourneyId?.trim()) {
     throw new Error('--journey-id requires a value');
@@ -526,7 +567,27 @@ async function compose(config: Config): Promise<void> {
   if (!specPath) {
     throw new Error(
       'Usage: npx tsx compose-offer.ts <offer-spec.json> [--attach <payload-folder>] ' +
-        '[--journey-id <id>] [--dry-run] [--json]',
+        '[--journey-id <id>] [--dry-run] [--json] [--atomic [--idempotency-key <key>]]',
+    );
+  }
+  if ('atomic' in flags && !atomic) throw new Error('--atomic takes no value. Nothing was sent.');
+  if ('idempotency-key' in flags && !atomic) {
+    throw new Error('--idempotency-key needs --atomic (the one-call arrangement). Nothing was sent.');
+  }
+  if (atomic && existingJourneyId) {
+    throw new Error(
+      '--atomic cannot be combined with --journey-id: an atomic call creates nothing when it is refused, ' +
+        'so there is no journey to resume. Nothing was sent.',
+    );
+  }
+  if ('idempotency-key' in flags && keyFlag === undefined) {
+    throw new Error('--idempotency-key needs a value. Nothing was sent.');
+  }
+  const idempotencyKey = keyFlag === undefined ? undefined : assertIdempotencyKey(keyFlag);
+  if (idempotencyKey && idempotencyKey.length + ADVANCE_KEY_SUFFIX.length > MAX_IDEMPOTENCY_KEY_LENGTH) {
+    throw new Error(
+      `--idempotency-key may be at most ${MAX_IDEMPOTENCY_KEY_LENGTH - ADVANCE_KEY_SUFFIX.length} characters here: ` +
+        `the quote step sends it with "${ADVANCE_KEY_SUFFIX}" appended. Nothing was sent.`,
     );
   }
 
@@ -540,6 +601,15 @@ async function compose(config: Config): Promise<void> {
   const parsed = readSpec(specPath);
   if (!parsed.spec) refuse(4, 'invalid_spec', { issues: parsed.issues });
   const spec = parsed.spec as OfferSpec;
+  if (atomic && spec.services.length > MAX_ARRANGE_OFFER_SERVICES) {
+    refuse(4, 'too_many_services_for_atomic', {
+      services: spec.services.length,
+      max: MAX_ARRANGE_OFFER_SERVICES,
+      detail:
+        `POST /journeys/arrange-offer takes at most ${MAX_ARRANGE_OFFER_SERVICES} services. Split the quote ` +
+        'into several offers, or file it without --atomic.',
+    });
+  }
 
   const apiKey = requireApiKey(config);
   // Read the staged document up front: a missing or ambiguous payload folder must
@@ -632,6 +702,34 @@ async function compose(config: Config): Promise<void> {
     const serviceIdByRowId = Object.fromEntries(
       spec.services.map((service) => [service.rowId, `<service-id:${service.rowId}>`]),
     );
+    if (atomic) {
+      console.log(
+        JSON.stringify(
+          {
+            status: 'dry-run',
+            mode: 'arrange-offer',
+            arrangeOffer: {
+              method: 'POST',
+              path: '/journeys/arrange-offer',
+              ...(idempotencyKey ? { idempotencyKey } : {}),
+              body: arrangeOfferBody(spec, issuerTenantKey!),
+            },
+            advance: {
+              method: 'POST',
+              path: `/journeys/${previewJourneyId}/strategy/advance`,
+              ...(idempotencyKey ? { idempotencyKey: `${idempotencyKey}${ADVANCE_KEY_SUFFIX}` } : {}),
+              body: advanceBody(spec, previewJourneyId, issuerTenantKey!, serviceIdByRowId),
+            },
+            attachment: payload
+              ? { method: 'POST', path: '/events/attachments', filename: payload.filename }
+              : null,
+          },
+          null,
+          2,
+        ),
+      );
+      return;
+    }
     console.log(
       JSON.stringify(
         {
@@ -675,7 +773,9 @@ async function compose(config: Config): Promise<void> {
 
   let journeyId = existingJourneyId;
   const createdJourney = !journeyId;
-  if (journeyId) {
+  if (atomic) {
+    // The arrangement below creates the journey; --atomic and --journey-id never meet (refused above).
+  } else if (journeyId) {
     section('Checking the resume journey');
     // The batch advance moves EVERY service on this journey, not only the ones created
     // here. A typo, or a journey that already carries work, would drag unrelated
@@ -752,7 +852,7 @@ async function compose(config: Config): Promise<void> {
       });
     }
   }
-  say('journeyId', journeyId);
+  if (!atomic) say('journeyId', journeyId);
 
   const createdServiceIds: string[] = [];
   const release = async (): Promise<{ releasedServices: string[]; releasedJourney: string | null; failures: string[] }> => {
@@ -809,14 +909,109 @@ async function compose(config: Config): Promise<void> {
       journeyId,
       serviceIds: createdServiceIds,
       nextStep:
-        'Nothing was deleted: this write may have committed before its response was lost, and ' +
-        'compensating on a guess would erase a filed quote. Check the journey (POST /offers/search, ' +
-        'or the Heroes UI) and finish or release it by hand. Do not rerun this command.',
+        atomic && idempotencyKey
+          ? 'Nothing was deleted: this write may have committed before its response was lost. Rerun this ' +
+            'exact command with the same --idempotency-key: Heroes replays the arrangement and the quote ' +
+            'step it already recorded and runs only what is missing.'
+          : 'Nothing was deleted: this write may have committed before its response was lost, and ' +
+            'compensating on a guess would erase a filed quote. Check the journey (POST /offers/search, ' +
+            'or the Heroes UI) and finish or release it by hand. Do not rerun this command.',
     });
 
-  section('Creating offer services');
   const serviceIdByRowId: Record<string, string> = {};
-  for (const service of spec.services) {
+  let arrangeReplayed = false;
+  if (atomic) {
+    section('Arranging the offer (one call)');
+    let arranged!: Awaited<ReturnType<typeof arrangeOffer>>;
+    try {
+      arranged = await arrangeOffer(config, {
+        apiKey,
+        body: arrangeOfferBody(spec, issuerTenantKey!),
+        idempotencyKey,
+      });
+    } catch (error) {
+      const part = refusedPart(error);
+      const index = refusedIndex(error);
+      const detail = {
+        ...(part ? { part } : {}),
+        ...(index !== undefined && spec.services[index] ? { rowId: spec.services[index].rowId } : {}),
+        detail: error instanceof Error ? error.message : String(error),
+      };
+      const code = apiErrorCode(error);
+      if (code === 'IDEMPOTENCY_CONFLICT') {
+        refuse(4, 'idempotency_key_reused', {
+          detail: 'Heroes already holds a different request under this --idempotency-key. Nothing was created.',
+          nextStep: 'Use a new key for a different spec, or rerun with the original spec.',
+        });
+      }
+      // The first request with this key is still running: whether it commits is not yet known.
+      if (code === 'IDEMPOTENCY_IN_PROGRESS' || !definitivelyRejected(error)) {
+        refuse(7, 'journey_create_unconfirmed', {
+          detail: detail.detail,
+          nextStep: idempotencyKey
+            ? 'Rerun this exact command with the same --idempotency-key: Heroes replays the arrangement if ' +
+              'it was made and creates it if it was not, so no second offer can appear.'
+            : 'Do NOT rerun this command: a retry mints a second offer. Find whether the journey exists ' +
+              '(POST /offers/search, or the Heroes UI). Next time pass --idempotency-key so a rerun is safe.',
+        });
+      }
+      // A definitive refusal of an atomic call left nothing behind, so there is nothing to release.
+      if (part === 'journey') refuse(4, 'journey_create_rejected', detail);
+      refuse(9, 'service_create_rejected', { ...detail, journeyId: null, releasedServices: [], releasedJourney: null, failures: [] });
+    }
+    const { result: arrangement, meta: arrangeMeta } = arranged;
+    journeyId = arrangement.journeyId;
+    arrangeReplayed = arrangeMeta.replayed;
+    for (const [position, service] of spec.services.entries()) {
+      const row =
+        arrangement.services.find((candidate) => candidate.instanceKey === service.rowId) ??
+        arrangement.services.find((candidate) => candidate.index === position);
+      if (row?.serviceId) {
+        serviceIdByRowId[service.rowId] = row.serviceId;
+        createdServiceIds.push(row.serviceId);
+      }
+    }
+    if (createdServiceIds.length !== spec.services.length) {
+      reconcile('arrange_offer_response_unreadable', {
+        detail:
+          `POST /journeys/arrange-offer answered without a service id for every row ` +
+          `(${createdServiceIds.length} of ${spec.services.length} found).`,
+      });
+    }
+    if (!jsonOnly) reportMeta(arrangeMeta, 'offer');
+    say('journeyId', journeyId);
+    // Same promise as the stepwise path: the OFFER relationship must be stored as itself. The arrangement
+    // answers with ids only, so read each service back. The services carry no strategy yet, so a mismatch
+    // is safe to release.
+    for (const service of spec.services) {
+      const serviceId = serviceIdByRowId[service.rowId];
+      let stored: unknown;
+      try {
+        stored = await api<unknown>(config, { method: 'GET', path: `/services/${encodeURIComponent(serviceId)}`, apiKey });
+      } catch (error) {
+        reconcile('offer_roles_unconfirmed', {
+          rowId: service.rowId,
+          detail: error instanceof Error ? error.message : String(error),
+        });
+      }
+      const roles = relationshipRoles(stored);
+      if (roles.issuer !== issuerTenantKey || roles.recipient !== spec.recipient.tenantKey) {
+        await releaseAndRefuse(6, 'issuer_recipient_write_unavailable', {
+          rowId: service.rowId,
+          expected: { issuer: issuerTenantKey, recipient: spec.recipient.tenantKey },
+          persisted: roles,
+          detail:
+            'The arranged service did not store the OFFER relationship. Do not remap issuer→assignee or ' +
+            'recipient→assigner; that records a relationship nobody agreed to. This needs a Heroes API fix.',
+        });
+      }
+      say(service.rowId, `${serviceId} (${service.serviceKey})`);
+    }
+  } else {
+    section('Creating offer services');
+  }
+  // An atomic run created its services in the arrangement above.
+  for (const service of atomic ? [] : spec.services) {
     let created!: { id: string };
     try {
       created = await api<{ id: string }>(config, {
@@ -859,13 +1054,18 @@ async function compose(config: Config): Promise<void> {
   section('Recording the quote (DIRECT_QUOTE / QUOTED)');
   const body = advanceBody(spec, journeyId!, issuerTenantKey!, serviceIdByRowId);
   let advanced!: { count?: number; advanced?: { serviceId: string; eventId: number }[] };
+  let advanceReplayed = false;
   try {
-    advanced = await api(config, {
+    const sent = await apiWithMeta<typeof advanced>(config, {
       method: 'POST',
       path: `/journeys/${journeyId}/strategy/advance`,
       apiKey,
       body,
+      idempotencyKey: atomic && idempotencyKey ? `${idempotencyKey}${ADVANCE_KEY_SUFFIX}` : undefined,
     });
+    advanced = sent.data;
+    advanceReplayed = sent.meta.replayed;
+    if (atomic && !jsonOnly) reportMeta(sent.meta, 'quote step');
   } catch (error) {
     const detail = { detail: error instanceof Error ? error.message : String(error) };
     // The advance is transactional, but transactional is not the same as observed. A
@@ -890,7 +1090,14 @@ async function compose(config: Config): Promise<void> {
     console.log('\n  No charges in the spec — the offer carries no offer_charges payload.');
   }
 
-  if (payload) {
+  // A replayed quote step is one an earlier run already recorded, and that run may or may not have attached
+  // the document. Uploading again could attach it twice, so the upload is left to a check by hand.
+  const attachmentSkipped = !!payload && advanceReplayed;
+  if (attachmentSkipped) {
+    section('Attaching the vendor document');
+    const nextStep = `npx tsx upload-attachment.ts ${eventId} ${attachFolder}`;
+    say('attachment', `NOT repeated: Heroes replayed the quote step. If the event has no document, run: ${nextStep}`);
+  } else if (payload) {
     section('Attaching the vendor document');
     if (eventId === undefined) {
       throw new Refusal(8, {
@@ -930,8 +1137,15 @@ async function compose(config: Config): Promise<void> {
     })),
     eventId: eventId ?? null,
     eventIds,
-    attachmentEventId: payload ? (eventId ?? null) : null,
-    attachment: payload?.filename ?? null,
+    attachmentEventId: payload && !attachmentSkipped ? (eventId ?? null) : null,
+    attachment: payload && !attachmentSkipped ? payload.filename : null,
+    ...(attachmentSkipped
+      ? {
+          attachmentSkipped: 'replayed_quote_step',
+          attachmentNextStep: `npx tsx upload-attachment.ts ${eventId} ${attachFolder}`,
+        }
+      : {}),
+    ...(atomic ? { atomic: true, replayed: arrangeReplayed || advanceReplayed } : {}),
   };
   section('Done');
   say('journeyId', journeyId);

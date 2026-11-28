@@ -17,6 +17,7 @@ type RecordedRequest = {
   apiKey?: string;
   body: Buffer;
   locationFormat?: string;
+  idempotencyKey?: string;
 };
 
 async function listen(server: ReturnType<typeof createServer>): Promise<number> {
@@ -117,12 +118,18 @@ interface StubOptions {
   serviceCreate?: (response: ServerResponse) => void;
   advance?: (response: ServerResponse) => void;
   attachment?: (response: ServerResponse) => void;
+  /** Answer for `POST /journeys/arrange-offer`; defaults to a 201 naming one service per requested row. */
+  arrangeOffer?: (response: ServerResponse, sent: Record<string, any>) => void;
 }
 
 /** A Heroes stub that answers the reads compose-offer must do before any write. */
 function heroesStub(requests: RecordedRequest[], options: StubOptions = {}) {
   const tenants = options.tenants ?? ['hapag-lloyd', 'hj-schryver-de'];
   let serviceCounter = 0;
+  // Bodies of the services this stub created, so `GET /services/{id}` can read the relationships back.
+  const createdServices = new Map<string, Record<string, any>>();
+  // Idempotency-Key semantics of the meter: same key and body replays, same key and another body is a 409.
+  const stored = new Map<string, { body: string; status: number; data: unknown }>();
   return createServer(async (request, response) => {
     const body = await bodyOf(request);
     requests.push({
@@ -130,12 +137,30 @@ function heroesStub(requests: RecordedRequest[], options: StubOptions = {}) {
       url: request.url,
       apiKey: request.headers['x-api-key'] as string | undefined,
       locationFormat: request.headers['x-heroes-location-format'] as string | undefined,
+      idempotencyKey: request.headers['idempotency-key'] as string | undefined,
       body,
     });
     const url = request.url ?? '';
     const json = (status: number, data: unknown) => {
       response.writeHead(status, { 'content-type': 'application/json' });
       response.end(JSON.stringify({ data }));
+    };
+    const idempotent = (status: number, make: () => unknown) => {
+      const key = request.headers['idempotency-key'] as string | undefined;
+      if (!key) return json(status, make());
+      const scoped = `${request.url}\u0000${key}`;
+      const earlier = stored.get(scoped);
+      if (earlier && earlier.body !== body.toString('utf8')) {
+        response.writeHead(409, { 'content-type': 'application/json' });
+        return response.end(JSON.stringify({ success: false, code: 'IDEMPOTENCY_CONFLICT', error: 'Key reused' }));
+      }
+      if (earlier) {
+        response.writeHead(earlier.status, { 'content-type': 'application/json', 'idempotent-replayed': 'true' });
+        return response.end(JSON.stringify({ data: earlier.data }));
+      }
+      const data = make();
+      stored.set(scoped, { body: body.toString('utf8'), status, data });
+      return json(status, data);
     };
 
     if (url === '/api/catalog/services') {
@@ -210,27 +235,64 @@ function heroesStub(requests: RecordedRequest[], options: StubOptions = {}) {
     if (request.method === 'GET' && /^\/api\/journeys\/[^/]+\/services$/.test(url)) {
       return json(200, { services: options.resumeJourneyServices ?? [] });
     }
-    if (url === '/api/services' && request.method === 'POST') {
-      if (options.serviceCreate) return options.serviceCreate(response);
-      serviceCounter += 1;
-      const sent = JSON.parse(body.toString('utf8'));
-      const participants = options.participantsFor
+    const participantsOf = (sent: Record<string, any>) =>
+      options.participantsFor
         ? options.participantsFor(sent)
         : [
             { id: 1, tenantId: 96, tenantKey: sent.participantTenantKeys?.issuer, role: 'issuer', references: [] },
             { id: 2, tenantId: 42, tenantKey: sent.participantTenantKeys?.recipient, role: 'recipient', references: [] },
           ];
-      return json(201, { id: `offer-service-${serviceCounter}`, serviceKey: sent.serviceKey, participants });
+    if (url === '/api/services' && request.method === 'POST') {
+      if (options.serviceCreate) return options.serviceCreate(response);
+      serviceCounter += 1;
+      const sent = JSON.parse(body.toString('utf8'));
+      return json(201, {
+        id: `offer-service-${serviceCounter}`,
+        serviceKey: sent.serviceKey,
+        participants: participantsOf(sent),
+      });
+    }
+    if (url === '/api/journeys/arrange-offer' && request.method === 'POST') {
+      const sent = JSON.parse(body.toString('utf8'));
+      if (options.arrangeOffer) return options.arrangeOffer(response, sent);
+      return idempotent(201, () => ({
+        journeyId: 'offer-journey-1',
+        ownerTenantKey: 'hj-schryver-de',
+        services: sent.services.map((service: Record<string, any>, index: number) => {
+          serviceCounter += 1;
+          const serviceId = `offer-service-${serviceCounter}`;
+          createdServices.set(serviceId, service);
+          return { index, ...(service.instanceKey ? { instanceKey: service.instanceKey } : {}), serviceId };
+        }),
+        advanced: [],
+        skipped: [],
+        relationships: [],
+        replayed: false,
+      }));
+    }
+    if (request.method === 'GET' && /^\/api\/services\/[^/]+$/.test(url)) {
+      const id = url.slice('/api/services/'.length);
+      // Ids a test minted itself (`id-of-…`) read back with the pair that was sent.
+      const sent =
+        createdServices.get(id) ??
+        (id.startsWith('id-of-')
+          ? { serviceKey: 'oceanfreight', participantTenantKeys: { issuer: 'hapag-lloyd', recipient: 'hj-schryver-de' } }
+          : undefined);
+      if (!sent) {
+        response.writeHead(404, { 'content-type': 'application/json' });
+        return response.end(JSON.stringify({ success: false, error: 'Service not found' }));
+      }
+      return json(200, { id: url.slice('/api/services/'.length), serviceKey: sent.serviceKey, participants: participantsOf(sent) });
     }
     if (request.method === 'POST' && url.endsWith('/strategy/advance')) {
       if (options.advance) return options.advance(response);
-      return json(200, {
+      return idempotent(200, () => ({
         count: 1,
         advanced: [{
           serviceId: 'offer-service-1', instanceId: 'instance-1', currentStep: 'QUOTED', eventId: 9001,
         }],
         skipped: [],
-      });
+      }));
     }
     if (url === '/api/events/attachments' && request.method === 'POST') {
       if (options.attachment) return options.attachment(response);
@@ -858,5 +920,384 @@ test('a percentage charge must arrive as a computed number, not an expression', 
     assert.deepEqual(requests, []);
     const printed = JSON.parse(result.stdout.slice(result.stdout.indexOf('{')));
     assert.match(printed.issues.join('\n'), /amount must be a number/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// --atomic: the journey, its services and their relationships in one arrange-offer call
+// ---------------------------------------------------------------------------
+
+test('an atomic dry run previews one arrange-offer call and the quote step, and writes nothing', async () => {
+  await withStub('heroes-compose-offer-arrange-dry-', {}, async ({ workspace, port, requests }) => {
+    const spec = hapagSpec();
+    (spec.services as any[])[0].carriage = {
+      containerAllocation: 'exclusive',
+      vehicleType: 'vessel',
+      vehicleAllocation: 'shared',
+      handlingMethod: 'lift_on_lift_off',
+    };
+    const specPath = writeSpec(workspace, spec);
+
+    const stepwise = await runTool(workspace, port, ['compose-offer.ts', specPath, '--dry-run']);
+    const atomic = await runTool(workspace, port, [
+      'compose-offer.ts', specPath, '--dry-run', '--atomic', '--idempotency-key', 'quote-W241001250784',
+    ]);
+    assert.equal(stepwise.code, 0, stepwise.stderr || stepwise.stdout);
+    assert.equal(atomic.code, 0, atomic.stderr || atomic.stdout);
+    assert.deepEqual(writeRequests(requests), []);
+
+    const before = JSON.parse(stepwise.stdout.slice(stepwise.stdout.indexOf('{')));
+    const printed = JSON.parse(atomic.stdout.slice(atomic.stdout.indexOf('{')));
+    assert.equal(printed.status, 'dry-run');
+    assert.equal(printed.mode, 'arrange-offer');
+    // One call replaces the journey create and every service create.
+    assert.equal('journeyCreate' in printed, false);
+    assert.equal('serviceCreates' in printed, false);
+    assert.equal(printed.arrangeOffer.method, 'POST');
+    assert.equal(printed.arrangeOffer.path, '/journeys/arrange-offer');
+    assert.equal(printed.arrangeOffer.idempotencyKey, 'quote-W241001250784');
+
+    // Each service is the POST /services body, minus the journey, plus the spec's rowId as instanceKey.
+    const [service] = printed.arrangeOffer.body.services;
+    const { journeyId: _journeyId, ...stepwiseService } = before.serviceCreates[0].body;
+    assert.deepEqual(service, { instanceKey: 'svc-1', ...stepwiseService });
+    assert.equal('journeyId' in service, false);
+    assert.deepEqual(service.participantTenantKeys, { issuer: 'hapag-lloyd', recipient: 'hj-schryver-de' });
+    assert.equal(service.carriage.vehicleType, 'vessel');
+    // No strategy rides in the arrangement: the quote payload names the new service ids.
+    assert.deepEqual(Object.keys(printed.arrangeOffer.body), ['services']);
+
+    assert.equal(printed.advance.path, '/journeys/<journey-id>/strategy/advance');
+    assert.equal(printed.advance.idempotencyKey, 'quote-W241001250784:advance');
+    assert.deepEqual(printed.advance.body, before.advance.body);
+  });
+});
+
+test('atomic flags that cannot work are refused before any request', async () => {
+  await withStub('heroes-compose-offer-arrange-flags-', {}, async ({ workspace, port, requests }) => {
+    const specPath = writeSpec(workspace, hapagSpec());
+    const cases: Array<[string[], RegExp]> = [
+      [['--idempotency-key', 'k1', '--dry-run'], /--idempotency-key needs --atomic/],
+      [['--atomic', '--journey-id', 'j-1', '--dry-run'], /--atomic cannot be combined with --journey-id/],
+      [['--atomic', '--idempotency-key', 'k'.repeat(121), '--dry-run'], /at most 120 characters/],
+      [['--atomic', '--idempotency-key', 'has space', '--dry-run'], /printable ASCII/],
+    ];
+    for (const [flags, message] of cases) {
+      const result = await runTool(workspace, port, ['compose-offer.ts', specPath, ...flags]);
+      assert.notEqual(result.code, 0, flags.join(' '));
+      assert.match(result.stderr + result.stdout, message, flags.join(' '));
+    }
+    assert.deepEqual(requests, []);
+  });
+});
+
+test('an atomic run is refused above the 50 services one arrange-offer call takes', async () => {
+  await withStub('heroes-compose-offer-arrange-max-', {}, async ({ workspace, port, requests }) => {
+    const base = hapagSpec();
+    const service = (base.services as any[])[0];
+    const many = Array.from({ length: 51 }, (_, index) => ({ ...service, rowId: `svc-${index + 1}` }));
+    const specPath = writeSpec(workspace, { ...base, services: many });
+
+    const result = await runTool(workspace, port, ['compose-offer.ts', specPath, '--atomic', '--dry-run']);
+    assert.equal(result.code, 4, result.stderr || result.stdout);
+    const printed = JSON.parse(result.stdout.slice(result.stdout.indexOf('{')));
+    assert.equal(printed.reason, 'too_many_services_for_atomic');
+    assert.equal(printed.max, 50);
+    assert.deepEqual(requests, []);
+
+    // The stepwise path has no such limit.
+    const stepwise = await runTool(workspace, port, ['compose-offer.ts', specPath, '--dry-run']);
+    assert.equal(stepwise.code, 0, stepwise.stderr || stepwise.stdout);
+  });
+});
+
+const refusalBody = (code: string, message: string, details: Record<string, unknown>) =>
+  JSON.stringify({ success: false, error: { code, message, details } });
+
+function respond(response: ServerResponse, status: number, body: string): void {
+  response.writeHead(status, { 'content-type': 'application/json' });
+  response.end(body);
+}
+
+const printedOf = (result: { stdout: string }) => JSON.parse(result.stdout.slice(result.stdout.indexOf('{')));
+const callsOf = (requests: RecordedRequest[]) => requests.map((request) => `${request.method} ${request.url}`);
+
+function twoServiceSpec(): Record<string, unknown> {
+  const base = hapagSpec();
+  const first = (base.services as any[])[0];
+  return {
+    ...base,
+    services: [
+      first,
+      {
+        ...first,
+        rowId: 'svc-2',
+        serviceKey: 'airfreight',
+        charges: [{ chargeKey: 'air-freight', amount: 5, currency: 'EUR' }],
+      },
+    ],
+  };
+}
+
+test('an atomic run files the offer with one arrange-offer call, then the quote, then the document', async () => {
+  await withStub('heroes-compose-offer-arrange-', {}, async ({ workspace, port, requests }) => {
+    const specPath = writeSpec(workspace, hapagSpec());
+    const attachment = stagedDocument(workspace);
+
+    const result = await runTool(workspace, port, ['compose-offer.ts', specPath, '--atomic', '--attach', attachment]);
+    assert.equal(result.code, 0, result.stderr || result.stdout);
+
+    // No POST /journeys and no POST /services: the arrangement made both.
+    assert.deepEqual(writeRequests(requests).map((request) => `${request.method} ${request.url}`), [
+      'POST /api/journeys/arrange-offer',
+      'POST /api/journeys/offer-journey-1/strategy/advance',
+      'POST /api/events/attachments',
+    ]);
+    assert.equal(requests.every((request) => request.apiKey === 'test-only-key'), true);
+    assert.equal(requests.some((request) => request.idempotencyKey !== undefined), false);
+    // The relationship is read back from the created service, as the stepwise path reads the create response.
+    assert.ok(callsOf(requests).includes('GET /api/services/offer-service-1'));
+
+    const arrangeBody = JSON.parse(writeRequests(requests)[0].body.toString('utf8'));
+    assert.deepEqual(Object.keys(arrangeBody), ['services']);
+    assert.equal(arrangeBody.services[0].instanceKey, 'svc-1');
+    assert.deepEqual(arrangeBody.services[0].participantTenantKeys, {
+      issuer: 'hapag-lloyd',
+      recipient: 'hj-schryver-de',
+    });
+    assert.equal('journeyId' in arrangeBody.services[0], false);
+
+    // The charges payload names the id the arrangement returned.
+    const advanceBody = JSON.parse(writeRequests(requests)[1].body.toString('utf8'));
+    assert.equal(advanceBody.strategyKey, 'DIRECT_QUOTE');
+    assert.equal(JSON.parse(advanceBody.payload).charges[0].heroesServiceId, 'offer-service-1');
+    assert.match(writeRequests(requests)[2].body.toString('latin1'), /name="eventIds"\r\n\r\n9001/);
+
+    const printed = printedOf(result);
+    assert.equal(printed.status, 'composed');
+    assert.equal(printed.atomic, true);
+    assert.equal(printed.replayed, false);
+    assert.equal(printed.journeyId, 'offer-journey-1');
+    assert.equal(printed.eventId, 9001);
+    assert.deepEqual(printed.services, [{ rowId: 'svc-1', serviceId: 'offer-service-1', serviceKey: 'oceanfreight' }]);
+    assert.doesNotMatch(result.stdout + result.stderr, /test-only-key/);
+  });
+});
+
+test('an atomic run maps created ids back by instanceKey, whatever order Heroes answers in', async () => {
+  const arrangeOffer = (response: ServerResponse, sent: Record<string, any>) =>
+    respond(
+      response,
+      201,
+      JSON.stringify({
+        data: {
+          journeyId: 'offer-journey-1',
+          services: [...sent.services]
+            .map((service: Record<string, any>, index: number) => ({
+              index,
+              instanceKey: service.instanceKey,
+              serviceId: `id-of-${service.instanceKey}`,
+            }))
+            .reverse(),
+          advanced: [],
+          skipped: [],
+          relationships: [],
+          replayed: false,
+        },
+      }),
+    );
+  await withStub('heroes-compose-offer-arrange-keys-', { arrangeOffer }, async ({ workspace, port, requests }) => {
+    const specPath = writeSpec(workspace, twoServiceSpec());
+    const result = await runTool(workspace, port, ['compose-offer.ts', specPath, '--atomic']);
+    assert.equal(result.code, 0, result.stderr || result.stdout);
+
+    const printed = printedOf(result);
+    assert.deepEqual(printed.services, [
+      { rowId: 'svc-1', serviceId: 'id-of-svc-1', serviceKey: 'oceanfreight' },
+      { rowId: 'svc-2', serviceId: 'id-of-svc-2', serviceKey: 'airfreight' },
+    ]);
+    const advanceBody = JSON.parse(writeRequests(requests)[1].body.toString('utf8'));
+    assert.deepEqual(
+      JSON.parse(advanceBody.payload).charges.map((charge: any) => [charge.serviceRowId, charge.heroesServiceId]),
+      [['svc-1', 'id-of-svc-1'], ['svc-1', 'id-of-svc-1'], ['svc-2', 'id-of-svc-2']],
+    );
+  });
+});
+
+test('a rerun with the same idempotency key replays: one offer, the quote once, no second upload', async () => {
+  await withStub('heroes-compose-offer-arrange-key-', {}, async ({ workspace, port, requests }) => {
+    const specPath = writeSpec(workspace, hapagSpec());
+    const attachment = stagedDocument(workspace);
+    const args = ['compose-offer.ts', specPath, '--atomic', '--idempotency-key', 'quote-1', '--attach', attachment];
+
+    const first = await runTool(workspace, port, args);
+    assert.equal(first.code, 0, first.stderr || first.stdout);
+    assert.equal(printedOf(first).replayed, false);
+    const second = await runTool(workspace, port, args);
+    assert.equal(second.code, 0, second.stderr || second.stdout);
+    const replayed = printedOf(second);
+    assert.equal(replayed.replayed, true);
+    assert.equal(replayed.journeyId, 'offer-journey-1');
+    assert.equal(replayed.attachment, null);
+    assert.equal(replayed.attachmentSkipped, 'replayed_quote_step');
+    assert.match(replayed.attachmentNextStep, /upload-attachment\.ts 9001/);
+
+    const writes = writeRequests(requests);
+    assert.deepEqual(
+      writes.filter((request) => request.url?.endsWith('arrange-offer')).map((request) => request.idempotencyKey),
+      ['quote-1', 'quote-1'],
+    );
+    assert.deepEqual(
+      writes.filter((request) => request.url?.endsWith('/advance')).map((request) => request.idempotencyKey),
+      ['quote-1:advance', 'quote-1:advance'],
+    );
+    // One upload, from the first run only.
+    assert.equal(writes.filter((request) => request.url === '/api/events/attachments').length, 1);
+  });
+});
+
+test('reusing a key for a different spec is refused as a conflict, with nothing created', async () => {
+  await withStub('heroes-compose-offer-arrange-conflict-', {}, async ({ workspace, port }) => {
+    const specPath = writeSpec(workspace, hapagSpec());
+    const args = ['--atomic', '--idempotency-key', 'quote-2'];
+    assert.equal((await runTool(workspace, port, ['compose-offer.ts', specPath, ...args])).code, 0);
+
+    const other = writeSpec(workspace, twoServiceSpec());
+    const result = await runTool(workspace, port, ['compose-offer.ts', other, ...args]);
+    assert.equal(result.code, 4, result.stderr || result.stdout);
+    assert.equal(printedOf(result).reason, 'idempotency_key_reused');
+  });
+});
+
+test('a refused service names its part and row, and there is nothing to release', async () => {
+  const arrangeOffer = (response: ServerResponse) =>
+    respond(response, 409, refusalBody('CARRIAGE_REQUIRED', 'carriage is required', { part: 'service', index: 1 }));
+  await withStub('heroes-compose-offer-arrange-refused-', { arrangeOffer }, async ({ workspace, port, requests }) => {
+    const specPath = writeSpec(workspace, twoServiceSpec());
+    const result = await runTool(workspace, port, ['compose-offer.ts', specPath, '--atomic']);
+    assert.equal(result.code, 9, result.stderr || result.stdout);
+    const printed = printedOf(result);
+    assert.equal(printed.reason, 'service_create_rejected');
+    assert.equal(printed.part, 'service');
+    assert.equal(printed.rowId, 'svc-2');
+    assert.match(printed.detail, /Refused at the service part \(services\[1\]\)\. The arrangement is atomic/);
+    assert.deepEqual(printed.releasedServices, []);
+    assert.equal(printed.releasedJourney, null);
+    assert.deepEqual(callsOf(writeRequests(requests)), ['POST /api/journeys/arrange-offer']);
+  });
+});
+
+test('a refused journey part is a rejection before any write, exit 4', async () => {
+  const arrangeOffer = (response: ServerResponse) =>
+    respond(response, 403, refusalBody('FORBIDDEN', 'API key lacks journey.create', { part: 'journey' }));
+  await withStub('heroes-compose-offer-arrange-journey-', { arrangeOffer }, async ({ workspace, port, requests }) => {
+    const specPath = writeSpec(workspace, hapagSpec());
+    const result = await runTool(workspace, port, ['compose-offer.ts', specPath, '--atomic']);
+    assert.equal(result.code, 4, result.stderr || result.stdout);
+    assert.equal(printedOf(result).reason, 'journey_create_rejected');
+    assert.deepEqual(callsOf(writeRequests(requests)), ['POST /api/journeys/arrange-offer']);
+  });
+});
+
+test('a lost arrange-offer answer is exit 7, rerunnable only when a key was sent', async () => {
+  const arrangeOffer = (response: ServerResponse) => respond(response, 500, JSON.stringify({ success: false, error: 'boom' }));
+  await withStub('heroes-compose-offer-arrange-lost-', { arrangeOffer }, async ({ workspace, port, requests }) => {
+    const specPath = writeSpec(workspace, hapagSpec());
+    const bare = await runTool(workspace, port, ['compose-offer.ts', specPath, '--atomic']);
+    assert.equal(bare.code, 7, bare.stderr || bare.stdout);
+    assert.match(printedOf(bare).nextStep, /Do NOT rerun/);
+    assert.match(printedOf(bare).nextStep, /--idempotency-key/);
+
+    const keyed = await runTool(workspace, port, ['compose-offer.ts', specPath, '--atomic', '--idempotency-key', 'k-7']);
+    assert.equal(keyed.code, 7, keyed.stderr || keyed.stdout);
+    assert.match(printedOf(keyed).nextStep, /Rerun this exact command with the same --idempotency-key/);
+    assert.equal(requests.some((request) => request.method === 'DELETE'), false);
+  });
+});
+
+test('a key whose first request is still running is unconfirmed, not a rejection', async () => {
+  const arrangeOffer = (response: ServerResponse) =>
+    respond(response, 409, JSON.stringify({ success: false, code: 'IDEMPOTENCY_IN_PROGRESS', error: 'Still running' }));
+  await withStub('heroes-compose-offer-arrange-progress-', { arrangeOffer }, async ({ workspace, port }) => {
+    const specPath = writeSpec(workspace, hapagSpec());
+    const result = await runTool(workspace, port, ['compose-offer.ts', specPath, '--atomic', '--idempotency-key', 'k-9']);
+    assert.equal(result.code, 7, result.stderr || result.stdout);
+    assert.equal(printedOf(result).reason, 'journey_create_unconfirmed');
+  });
+});
+
+test('arranged services that lack the issuer/recipient rows are released, not remapped', async () => {
+  const participantsFor = () => [{ id: 1, tenantId: 42, tenantKey: 'hj-schryver-de', role: 'assigner', references: [] }];
+  await withStub('heroes-compose-offer-arrange-roles-', { participantsFor }, async ({ workspace, port, requests }) => {
+    const specPath = writeSpec(workspace, hapagSpec());
+    const result = await runTool(workspace, port, ['compose-offer.ts', specPath, '--atomic']);
+    assert.equal(result.code, 6, result.stderr || result.stdout);
+    const printed = printedOf(result);
+    assert.equal(printed.reason, 'issuer_recipient_write_unavailable');
+    assert.deepEqual(printed.releasedServices, ['offer-service-1']);
+    assert.equal(printed.releasedJourney, 'offer-journey-1');
+    assert.deepEqual(callsOf(requests.filter((request) => request.method === 'DELETE')), [
+      'DELETE /api/services/offer-service-1',
+      'DELETE /api/journeys/offer-journey-1',
+    ]);
+    assert.equal(callsOf(requests).some((call) => call.endsWith('/strategy/advance')), false);
+  });
+});
+
+test('a quote step the server refused releases the arranged offer whole', async () => {
+  const advance = (response: ServerResponse) => respond(response, 400, JSON.stringify({ success: false, error: 'bad quote' }));
+  await withStub('heroes-compose-offer-arrange-advance-', { advance }, async ({ workspace, port, requests }) => {
+    const specPath = writeSpec(workspace, twoServiceSpec());
+    const result = await runTool(workspace, port, ['compose-offer.ts', specPath, '--atomic']);
+    assert.equal(result.code, 9, result.stderr || result.stdout);
+    const printed = printedOf(result);
+    assert.equal(printed.reason, 'advance_rejected');
+    assert.deepEqual(printed.releasedServices, ['offer-service-1', 'offer-service-2']);
+    assert.equal(printed.releasedJourney, 'offer-journey-1');
+    assert.deepEqual(callsOf(requests.filter((request) => request.method === 'DELETE')), [
+      'DELETE /api/services/offer-service-1',
+      'DELETE /api/services/offer-service-2',
+      'DELETE /api/journeys/offer-journey-1',
+    ]);
+  });
+});
+
+test('a lost quote-step answer keeps everything and names the same-key rerun', async () => {
+  const advance = (response: ServerResponse) => respond(response, 502, JSON.stringify({ success: false, error: 'gateway' }));
+  await withStub('heroes-compose-offer-arrange-advance-lost-', { advance }, async ({ workspace, port, requests }) => {
+    const specPath = writeSpec(workspace, hapagSpec());
+    const result = await runTool(workspace, port, ['compose-offer.ts', specPath, '--atomic', '--idempotency-key', 'k-10']);
+    assert.equal(result.code, 10, result.stderr || result.stdout);
+    const printed = printedOf(result);
+    assert.equal(printed.reason, 'advance_unconfirmed');
+    assert.deepEqual(printed.serviceIds, ['offer-service-1']);
+    assert.match(printed.nextStep, /Rerun this exact command with the same --idempotency-key/);
+    assert.equal(requests.some((request) => request.method === 'DELETE'), false);
+  });
+});
+
+test('an arrange-offer answer without a service id for every row is kept for reconciliation', async () => {
+  const arrangeOffer = (response: ServerResponse) =>
+    respond(response, 201, JSON.stringify({ data: { journeyId: 'offer-journey-1', services: [], replayed: false } }));
+  await withStub('heroes-compose-offer-arrange-unreadable-', { arrangeOffer }, async ({ workspace, port, requests }) => {
+    const specPath = writeSpec(workspace, hapagSpec());
+    const result = await runTool(workspace, port, ['compose-offer.ts', specPath, '--atomic']);
+    assert.equal(result.code, 10, result.stderr || result.stdout);
+    assert.equal(printedOf(result).reason, 'arrange_offer_response_unreadable');
+    assert.equal(requests.some((request) => request.method === 'DELETE'), false);
+  });
+});
+
+test('the stepwise path still makes the journey and service calls it always did', async () => {
+  await withStub('heroes-compose-offer-stepwise-', {}, async ({ workspace, port, requests }) => {
+    const specPath = writeSpec(workspace, hapagSpec());
+    const result = await runTool(workspace, port, ['compose-offer.ts', specPath]);
+    assert.equal(result.code, 0, result.stderr || result.stdout);
+    assert.deepEqual(callsOf(writeRequests(requests)), [
+      'POST /api/journeys',
+      'POST /api/services',
+      'POST /api/journeys/offer-journey-1/strategy/advance',
+    ]);
+    assert.equal('atomic' in printedOf(result), false);
   });
 });
