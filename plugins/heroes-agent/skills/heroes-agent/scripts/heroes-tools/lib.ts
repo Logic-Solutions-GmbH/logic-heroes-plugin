@@ -100,6 +100,8 @@ export class ApiError extends Error {
     public status: number,
     message: string,
     public body?: unknown,
+    /** Seconds Heroes asked the caller to wait (429 only), when it said so. */
+    public retryAfterSeconds?: number,
   ) {
     super(message);
     this.name = 'ApiError';
@@ -126,6 +128,107 @@ interface ApiOptions {
   query?: Record<string, string | undefined>;
   /** Extra request headers. `x-api-key` and `content-type` are always set by the client. */
   headers?: Record<string, string>;
+  /**
+   * Sent as `Idempotency-Key` (POST only). Heroes honours it on event creation, batch advance, and
+   * arrange-offer/shipment: a repeat with the same key and body replays the stored response instead of
+   * doing the work twice. See `assertIdempotencyKey`.
+   */
+  idempotencyKey?: string;
+}
+
+/** Longest `Idempotency-Key` Heroes accepts (apps/api `meter.ts` MAX_IDEMPOTENCY_KEY_LENGTH); longer is 422. */
+export const MAX_IDEMPOTENCY_KEY_LENGTH = 128;
+
+/** Fail before any request when a key is one Heroes would refuse or a header cannot carry. */
+export function assertIdempotencyKey(key: string): string {
+  if (key.length === 0 || key.length > MAX_IDEMPOTENCY_KEY_LENGTH) {
+    throw new Error(`Idempotency key must be 1-${MAX_IDEMPOTENCY_KEY_LENGTH} characters (got ${key.length}). Nothing was sent.`);
+  }
+  if (!/^[\x21-\x7e]+$/.test(key)) {
+    throw new Error('Idempotency key may contain only printable ASCII without spaces. Nothing was sent.');
+  }
+  return key;
+}
+
+/**
+ * Read `--idempotency-key <key>` and `--event-at <ISO-8601>` from parsed flags, validated before any request.
+ *
+ * Heroes replays a stored response only when the key AND the body match (apps/api `meter.ts` hashes path + body),
+ * and every event carries a required `eventAt`. A default `now` would differ on each run and turn a safe rerun
+ * into 409 IDEMPOTENCY_CONFLICT, so a key must come with an explicit `--event-at` that the rerun repeats.
+ */
+export function idempotencyFlags(flags: Record<string, string | boolean>): {
+  idempotencyKey?: string;
+  eventAt?: string;
+} {
+  const key = flags['idempotency-key'];
+  const at = flags['event-at'];
+  if (key !== undefined && typeof key !== 'string') throw new Error('--idempotency-key needs a value. Nothing was sent.');
+  if (at !== undefined && typeof at !== 'string') throw new Error('--event-at needs a value. Nothing was sent.');
+  if (at !== undefined && !(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)$/.test(at) && !Number.isNaN(Date.parse(at)))) {
+    throw new Error('--event-at must be an ISO-8601 instant with Z or an offset, e.g. 2026-11-28T09:30:00Z. Nothing was sent.');
+  }
+  if (key !== undefined && at === undefined) {
+    throw new Error(
+      '--idempotency-key needs --event-at <ISO-8601 with Z/offset>: a rerun must repeat the same body, including the ' +
+        'timestamp, or Heroes answers 409 IDEMPOTENCY_CONFLICT. Nothing was sent.',
+    );
+  }
+  return { idempotencyKey: key === undefined ? undefined : assertIdempotencyKey(key), eventAt: at };
+}
+
+/** What Heroes' meter reports in response headers (apps/api `meter.ts`, docs/usage-credits/request-path.md section 3). */
+export interface ResponseMeta {
+  /** `Idempotent-Replayed: true`: Heroes returned the stored response of an earlier request with this key. */
+  replayed: boolean;
+  /**
+   * `X-Credits-*`. Heroes sends these only for accounts whose credits are visible, so absence means
+   * "not reported", not "free".
+   */
+  credits?: {
+    charged?: number;
+    status?: string;
+    balance?: number;
+    mode?: string;
+    usageEventId?: string;
+    meterKey?: string;
+    meterVersion?: string;
+  };
+}
+
+function headerNumber(headers: Headers, name: string): number | undefined {
+  const raw = headers.get(name);
+  if (raw === null || raw.trim() === '') return undefined;
+  const value = Number(raw);
+  return Number.isFinite(value) ? value : undefined;
+}
+
+export function parseResponseMeta(headers: Headers): ResponseMeta {
+  const replayed = headers.get('idempotent-replayed')?.toLowerCase() === 'true';
+  const credits = {
+    charged: headerNumber(headers, 'x-credits-charged'),
+    status: headers.get('x-credits-status') ?? undefined,
+    balance: headerNumber(headers, 'x-credits-balance'),
+    mode: headers.get('x-credits-mode') ?? undefined,
+    usageEventId: headers.get('x-usage-event-id') ?? undefined,
+    meterKey: headers.get('x-meter-key') ?? undefined,
+    meterVersion: headers.get('x-meter-version') ?? undefined,
+  };
+  const present = Object.values(credits).some((value) => value !== undefined);
+  return present ? { replayed, credits } : { replayed };
+}
+
+/** One line for output, e.g. `0 credits charged (free), balance 1200 [events.create]`. */
+export function formatCredits(meta: ResponseMeta): string | undefined {
+  const c = meta.credits;
+  if (!c) return undefined;
+  const parts = [
+    c.charged !== undefined ? `${c.charged} credits charged` : undefined,
+    c.status ? `(${c.status})` : undefined,
+    c.balance !== undefined ? `balance ${c.balance}` : undefined,
+    c.meterKey ? `[${c.meterKey}]` : undefined,
+  ].filter(Boolean);
+  return parts.join(' ') || undefined;
 }
 
 /**
@@ -161,11 +264,104 @@ function apiErrorDetail(value: unknown): string | undefined {
   return parts.length ? parts.join(': ') : undefined;
 }
 
+function errorDetails(json: any): Record<string, unknown> {
+  const details = json?.error?.details ?? json?.details;
+  return details && typeof details === 'object' ? (details as Record<string, unknown>) : {};
+}
+
+/**
+ * Turn a Heroes failure into an actionable hint. Sources: logic-heroes apps/api `meter.ts` (402, idempotency
+ * 409/503), `rate-limit.ts` (429), `body-limit.ts` (413). None of these is retried automatically: a 402 will not
+ * clear by retrying, a 429 needs the stated wait, and a blind retry of a write is what an Idempotency-Key is for.
+ */
+function errorHint(
+  status: number,
+  code: string,
+  json: any,
+  headers: Headers,
+): { hint?: string; retryAfterSeconds?: number } {
+  const details = errorDetails(json);
+  if (code === LOCATION_FORMAT_UNSUPPORTED) return { hint: LOCATION_FORMAT_HINT };
+  if (status === 402) {
+    const numbers = [
+      typeof details.balanceCredits === 'number' ? `balance ${details.balanceCredits} credits` : undefined,
+      typeof details.estimatedCredits === 'number' ? `estimated cost ${details.estimatedCredits} credits` : undefined,
+    ].filter(Boolean);
+    return {
+      hint:
+        'Heroes refused this request for billing reasons and did not run or charge it' +
+        (numbers.length ? ` (${numbers.join(', ')})` : '') +
+        '. Retrying will not help: tell the human so a billing administrator can settle the account.',
+    };
+  }
+  if (status === 429) {
+    const reset = headerNumber(headers, 'x-ratelimit-reset');
+    const fromHeader = reset !== undefined ? Math.max(0, Math.ceil(reset - Date.now() / 1000)) : undefined;
+    const fromBody = typeof details.retryAfter === 'number' ? Math.max(0, Math.ceil(details.retryAfter)) : undefined;
+    const wait = fromHeader ?? fromBody;
+    return {
+      retryAfterSeconds: wait,
+      hint:
+        wait !== undefined
+          ? `Rate limited by Heroes. Wait ${wait}s before rerunning; this tool does not retry automatically.`
+          : 'Rate limited by Heroes. Wait before rerunning; this tool does not retry automatically.',
+    };
+  }
+  if (status === 413) {
+    const max = typeof details.maxBytes === 'number' ? details.maxBytes : undefined;
+    return {
+      hint:
+        'The request body is larger than Heroes accepts' +
+        (max !== undefined ? ` (limit ${max} bytes, ${(max / 1024 / 1024).toFixed(0)} MiB)` : '') +
+        '. Shrink or split the payload; nothing was recorded.',
+    };
+  }
+  if (code === 'IDEMPOTENCY_CONFLICT') {
+    return { hint: 'This Idempotency-Key was already used with a different request. Use a new key for a different request.' };
+  }
+  if (code === 'IDEMPOTENCY_IN_PROGRESS') {
+    return {
+      hint:
+        'A request with this Idempotency-Key is still running. Wait a moment and rerun the same command with the same key, ' +
+        'or check service-status.ts first.',
+    };
+  }
+  if (code === 'IDEMPOTENCY_UNAVAILABLE') {
+    return { hint: 'Heroes could not check the Idempotency-Key and did not run the request, so rerunning it is safe.' };
+  }
+  return {};
+}
+
+/** Build the error for a non-2xx Heroes response, shared by JSON calls and the multipart upload. */
+function buildApiError(res: Response, text: string, json: any, prefix = ''): ApiError {
+  // The API returns rich messages (e.g. "Only the target tenant can accept
+  // or reject a handshake request") — surface them verbatim. Heroes also
+  // sends a `code` field (`SERVICE_COLLABORATION_CONFLICT`); include it so
+  // CLI callers can name the refusal without reading the body.
+  const code =
+    (typeof json?.code === 'string' ? json.code.trim() : '') ||
+    (typeof json?.error?.code === 'string' ? json.error.code.trim() : '');
+  const detail =
+    apiErrorDetail(json?.message ?? json?.error ?? json) ??
+    (text && !json ? text : undefined) ??
+    res.statusText;
+  const { hint, retryAfterSeconds } = errorHint(res.status, code, json, res.headers);
+  const parts = [code, detail, hint].filter((part) => !!part);
+  const message = parts
+    .filter((part, index) => index === 0 || !code || !part.includes(code))
+    .join(': ');
+  return new ApiError(res.status, `${prefix}${res.status} ${message}`, json, retryAfterSeconds);
+}
+
 /** Call a JSON endpoint and return both the HTTP status and the unwrapped `data` field. */
 async function requestJson<T>(
   config: Config,
   opts: ApiOptions,
-): Promise<{ status: number; data: T }> {
+): Promise<{ status: number; data: T; headers: Headers }> {
+  if (opts.idempotencyKey !== undefined) {
+    if (opts.method !== 'POST') throw new Error('An Idempotency-Key only applies to POST requests.');
+    assertIdempotencyKey(opts.idempotencyKey);
+  }
   const url = new URL(config.apiUrl + opts.path);
   for (const [k, v] of Object.entries(opts.query ?? {})) {
     if (v !== undefined) url.searchParams.set(k, v);
@@ -175,6 +371,7 @@ async function requestJson<T>(
     method: opts.method,
     headers: {
       ...(opts.headers ?? {}),
+      ...(opts.idempotencyKey !== undefined ? { 'Idempotency-Key': opts.idempotencyKey } : {}),
       'x-api-key': opts.apiKey,
       ...(opts.body ? { 'content-type': 'application/json' } : {}),
     },
@@ -189,36 +386,24 @@ async function requestJson<T>(
     json = undefined;
   }
 
-  if (!res.ok) {
-    // The API returns rich messages (e.g. "Only the target tenant can accept
-    // or reject a handshake request") — surface them verbatim. Heroes also
-    // sends a `code` field (`SERVICE_COLLABORATION_CONFLICT`); include it so
-    // CLI callers can name the refusal without reading the body.
-    const code =
-      (typeof json?.code === 'string' ? json.code.trim() : '') ||
-      (typeof json?.error?.code === 'string' ? json.error.code.trim() : '');
-    const detail =
-      apiErrorDetail(json?.message ?? json?.error ?? json) ??
-      (text && !json ? text : undefined) ??
-      res.statusText;
-    const parts = [
-      code,
-      detail,
-      code === LOCATION_FORMAT_UNSUPPORTED ? LOCATION_FORMAT_HINT : undefined,
-    ].filter((part) => !!part);
-    const message = parts
-      .filter((part, index) => index === 0 || !code || !part.includes(code))
-      .join(': ');
-    throw new ApiError(res.status, `${res.status} ${message}`, json);
-  }
+  if (!res.ok) throw buildApiError(res, text, json);
 
-  return { status: res.status, data: (json?.data ?? json) as T };
+  return { status: res.status, data: (json?.data ?? json) as T, headers: res.headers };
 }
 
 /** Call a JSON endpoint and return the unwrapped `data` field. */
 export async function api<T = any>(config: Config, opts: ApiOptions): Promise<T> {
   const { data } = await requestJson<T>(config, opts);
   return data;
+}
+
+/** Like `api`, but also returns what the response headers say (credits charged, idempotent replay). */
+export async function apiWithMeta<T = any>(
+  config: Config,
+  opts: ApiOptions,
+): Promise<{ data: T; meta: ResponseMeta }> {
+  const { data, headers } = await requestJson<T>(config, opts);
+  return { data, meta: parseResponseMeta(headers) };
 }
 
 export interface JourneyReleaseResult {
@@ -600,15 +785,7 @@ export async function uploadAttachment(
     } catch {
       json = undefined;
     }
-    const message =
-      apiErrorDetail(json?.message ?? json?.error ?? json) ??
-      (text && !json ? text : undefined) ??
-      res.statusText;
-    throw new ApiError(
-      res.status,
-      `Attachment upload failed: ${res.status} ${message}`,
-      json,
-    );
+    throw buildApiError(res, text, json, 'Attachment upload failed: ');
   }
 }
 
@@ -624,7 +801,9 @@ export interface EventBody {
 
 export interface CreatedEvent {
   event: any;
-  attachmentMode: 'none' | 'inline' | 'multipart';
+  /** `skipped-replay`: Heroes replayed an earlier event for this Idempotency-Key, so the upload was not repeated. */
+  attachmentMode: 'none' | 'inline' | 'multipart' | 'skipped-replay';
+  meta: ResponseMeta;
 }
 
 /**
@@ -633,15 +812,26 @@ export interface CreatedEvent {
  * Auto strategy: small text payloads (≤8 KB, text/json/xml) ride inline on the
  * event's `payload` field in a single request; anything larger or binary is
  * uploaded afterwards via the multipart attachments endpoint.
+ *
+ * With `idempotencyKey` (and the same `event.eventAt` on a rerun) Heroes replays the stored event instead of
+ * recording a second one. A replay does not repeat a multipart upload: the first run may or may not have
+ * finished it, so the caller is told to check `service-status.ts` and use `upload-attachment.ts` if it is missing.
+ * Credits Heroes reports in response headers are printed when present.
  */
 export async function createEventWithAttachment(
   config: Config,
-  args: { serviceId: string; apiKey: string; event: EventBody; payload?: Payload },
+  args: {
+    serviceId: string;
+    apiKey: string;
+    event: EventBody;
+    payload?: Payload;
+    idempotencyKey?: string;
+  },
 ): Promise<CreatedEvent> {
   const body: EventBody = {
     eventType: 'ACT',
-    eventAt: new Date().toISOString(),
     ...args.event,
+    eventAt: args.event.eventAt ?? new Date().toISOString(),
   };
 
   const { payload } = args;
@@ -659,18 +849,32 @@ export async function createEventWithAttachment(
     };
   }
 
-  const event = await api<any>(config, {
+  const { data: event, meta } = await apiWithMeta<any>(config, {
     method: 'POST',
     path: `/services/${args.serviceId}/events`,
     apiKey: args.apiKey,
     body,
+    idempotencyKey: args.idempotencyKey,
   });
 
+  const credits = formatCredits(meta);
+  if (credits) kv('credits', credits);
+  if (meta.replayed) {
+    kv('replayed', 'Heroes returned the event already recorded under this Idempotency-Key; nothing new was written');
+  }
+
   if (payload && !inline) {
+    if (meta.replayed) {
+      console.log(
+        `  The attachment upload was NOT repeated. Check service-status.ts for event ${event.id}; if its attachment is ` +
+          'missing, run upload-attachment.ts for that event.',
+      );
+      return { event, attachmentMode: 'skipped-replay', meta };
+    }
     await uploadAttachment(config, args.apiKey, event.id, payload);
   }
 
-  return { event, attachmentMode: payload ? (inline ? 'inline' : 'multipart') : 'none' };
+  return { event, attachmentMode: payload ? (inline ? 'inline' : 'multipart') : 'none', meta };
 }
 
 // ---------------------------------------------------------------------------
