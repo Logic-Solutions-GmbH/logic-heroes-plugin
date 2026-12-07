@@ -860,3 +860,92 @@ test('a percentage charge must arrive as a computed number, not an expression', 
     assert.match(printed.issues.join('\n'), /amount must be a number/);
   });
 });
+
+// ---------------------------------------------------------------------------
+// --atomic: the journey, its services and their relationships in one arrange-offer call
+// ---------------------------------------------------------------------------
+
+test('an atomic dry run previews one arrange-offer call and the quote step, and writes nothing', async () => {
+  await withStub('heroes-compose-offer-arrange-dry-', {}, async ({ workspace, port, requests }) => {
+    const spec = hapagSpec();
+    (spec.services as any[])[0].carriage = {
+      containerAllocation: 'exclusive',
+      vehicleType: 'vessel',
+      vehicleAllocation: 'shared',
+      handlingMethod: 'lift_on_lift_off',
+    };
+    const specPath = writeSpec(workspace, spec);
+
+    const stepwise = await runTool(workspace, port, ['compose-offer.ts', specPath, '--dry-run']);
+    const atomic = await runTool(workspace, port, [
+      'compose-offer.ts', specPath, '--dry-run', '--atomic', '--idempotency-key', 'quote-W241001250784',
+    ]);
+    assert.equal(stepwise.code, 0, stepwise.stderr || stepwise.stdout);
+    assert.equal(atomic.code, 0, atomic.stderr || atomic.stdout);
+    assert.deepEqual(writeRequests(requests), []);
+
+    const before = JSON.parse(stepwise.stdout.slice(stepwise.stdout.indexOf('{')));
+    const printed = JSON.parse(atomic.stdout.slice(atomic.stdout.indexOf('{')));
+    assert.equal(printed.status, 'dry-run');
+    assert.equal(printed.mode, 'arrange-offer');
+    // One call replaces the journey create and every service create.
+    assert.equal('journeyCreate' in printed, false);
+    assert.equal('serviceCreates' in printed, false);
+    assert.equal(printed.arrangeOffer.method, 'POST');
+    assert.equal(printed.arrangeOffer.path, '/journeys/arrange-offer');
+    assert.equal(printed.arrangeOffer.idempotencyKey, 'quote-W241001250784');
+
+    // Each service is the POST /services body, minus the journey, plus the spec's rowId as instanceKey.
+    const [service] = printed.arrangeOffer.body.services;
+    const { journeyId: _journeyId, ...stepwiseService } = before.serviceCreates[0].body;
+    assert.deepEqual(service, { instanceKey: 'svc-1', ...stepwiseService });
+    assert.equal('journeyId' in service, false);
+    assert.deepEqual(service.participantTenantKeys, { issuer: 'hapag-lloyd', recipient: 'hj-schryver-de' });
+    assert.equal(service.carriage.vehicleType, 'vessel');
+    // No strategy rides in the arrangement: the quote payload names the new service ids.
+    assert.deepEqual(Object.keys(printed.arrangeOffer.body), ['services']);
+
+    assert.equal(printed.advance.path, '/journeys/<journey-id>/strategy/advance');
+    assert.equal(printed.advance.idempotencyKey, 'quote-W241001250784:advance');
+    assert.deepEqual(printed.advance.body, before.advance.body);
+  });
+});
+
+test('atomic flags that cannot work are refused before any request', async () => {
+  await withStub('heroes-compose-offer-arrange-flags-', {}, async ({ workspace, port, requests }) => {
+    const specPath = writeSpec(workspace, hapagSpec());
+    const cases: Array<[string[], RegExp]> = [
+      [['--idempotency-key', 'k1', '--dry-run'], /--idempotency-key needs --atomic/],
+      [['--atomic', '--journey-id', 'j-1', '--dry-run'], /--atomic cannot be combined with --journey-id/],
+      [['--atomic'], /--atomic only previews for now: add --dry-run/],
+      [['--atomic', '--idempotency-key', 'k'.repeat(121), '--dry-run'], /at most 120 characters/],
+      [['--atomic', '--idempotency-key', 'has space', '--dry-run'], /printable ASCII/],
+    ];
+    for (const [flags, message] of cases) {
+      const result = await runTool(workspace, port, ['compose-offer.ts', specPath, ...flags]);
+      assert.notEqual(result.code, 0, flags.join(' '));
+      assert.match(result.stderr + result.stdout, message, flags.join(' '));
+    }
+    assert.deepEqual(requests, []);
+  });
+});
+
+test('an atomic run is refused above the 50 services one arrange-offer call takes', async () => {
+  await withStub('heroes-compose-offer-arrange-max-', {}, async ({ workspace, port, requests }) => {
+    const base = hapagSpec();
+    const service = (base.services as any[])[0];
+    const many = Array.from({ length: 51 }, (_, index) => ({ ...service, rowId: `svc-${index + 1}` }));
+    const specPath = writeSpec(workspace, { ...base, services: many });
+
+    const result = await runTool(workspace, port, ['compose-offer.ts', specPath, '--atomic', '--dry-run']);
+    assert.equal(result.code, 4, result.stderr || result.stdout);
+    const printed = JSON.parse(result.stdout.slice(result.stdout.indexOf('{')));
+    assert.equal(printed.reason, 'too_many_services_for_atomic');
+    assert.equal(printed.max, 50);
+    assert.deepEqual(requests, []);
+
+    // The stepwise path has no such limit.
+    const stepwise = await runTool(workspace, port, ['compose-offer.ts', specPath, '--dry-run']);
+    assert.equal(stepwise.code, 0, stepwise.stderr || stepwise.stdout);
+  });
+});
