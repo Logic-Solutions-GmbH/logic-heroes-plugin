@@ -187,6 +187,10 @@ function heroesStub(requests: RecordedRequest[], options: StubOptions = {}) {
           { code: 'arrival_deadline', name: 'Arrival deadline', description: 'Latest arrival' },
           { code: 'cargo_ready', name: 'Cargo ready', description: 'Cargo ready date' },
           { code: 'customs_clearance_by', name: 'Customs clearance by', description: 'Clearance deadline' },
+          { code: 'planned_transit', name: 'Planned transit', description: 'Planned transit window' },
+          { code: 'pickup_window', name: 'Pickup window', description: 'Pickup window' },
+          { code: 'order_cutoff', name: 'Order cutoff', description: 'Order cut-off' },
+          { code: 'dwell_time', name: 'Dwell time', description: 'Time spent at a location' },
         ],
       });
     }
@@ -486,6 +490,121 @@ test('carriage on a non-transport offer service is refused before the first requ
     const printed = JSON.parse(result.stdout.slice(result.stdout.indexOf('{')));
     assert.equal(printed.reason, 'invalid_spec');
     assert.match(printed.issues.join('\n'), /carriage is not allowed.*warehouse_handling/);
+  });
+});
+
+/** Four stops with distinct sequences, so route-stretch and per-location anchors can name them. */
+function routedSpec(service: Record<string, unknown>): Record<string, unknown> {
+  const base = hapagSpec();
+  const first = (base.services as any[])[0];
+  return {
+    ...base,
+    services: [
+      {
+        ...first,
+        locations: [
+          { code: 'DELEV', role: 'origin', sequence: 0 },
+          { code: 'BEANR', role: 'port_of_loading', sequence: 1 },
+          { code: 'DOCAU', role: 'transshipment', sequence: 2 },
+          { code: 'KYGCM', role: 'port_of_discharge', sequence: 3 },
+        ],
+        charges: undefined,
+        ...service,
+      },
+    ],
+  };
+}
+
+const PARENT_SERVICE = '550e8400-e29b-41d4-a716-446655440000';
+
+test('planned_transit stretches, relative timeframes and fulfilled_by reach POST /services as written', async () => {
+  await withStub('heroes-compose-offer-parity-', {}, async ({ workspace, port, requests }) => {
+    const relativeTimeframes = [
+      {
+        kind: 'arrival_deadline',
+        anchorKind: 'pickup_window',
+        offset: { value: 1, unit: 'working_day' },
+        timeOfDay: { to: '10:00' },
+      },
+      { kind: 'order_cutoff', anchorKind: 'pickup_window', offset: { value: -1, unit: 'working_day' }, timeOfDay: { to: '16:00' } },
+      { kind: 'dwell_time', duration: { value: 90, unit: 'minute' }, locationSequence: 1 },
+    ];
+    const relationships = [{ type: 'fulfilled_by', fromServiceId: PARENT_SERVICE }];
+    const timeframes = [
+      { kind: 'planned_transit', dateFrom: '2026-11-03', dateTo: '2026-12-12' },
+      { kind: 'planned_transit', dateFrom: '2026-11-03', dateTo: '2026-11-28', fromSequence: 1, toSequence: 2 },
+      { kind: 'planned_transit', dateFrom: '2026-11-30', dateTo: '2026-12-12', fromSequence: 2, toSequence: 3 },
+    ];
+    const specPath = writeSpec(workspace, routedSpec({ timeframes, relativeTimeframes, relationships }));
+
+    const result = await runTool(workspace, port, ['compose-offer.ts', specPath]);
+    assert.equal(result.code, 0, result.stderr || result.stdout);
+
+    const created = writeRequests(requests).find((request) => request.url === '/api/services');
+    assert.ok(created);
+    const sent = JSON.parse(created.body.toString('utf8'));
+    assert.deepEqual(sent.timeframes, timeframes);
+    assert.deepEqual(sent.relativeTimeframes, relativeTimeframes);
+    assert.deepEqual(sent.relationships, relationships);
+    // Not invented: a service that states none of them sends none of them.
+    const plain = await runTool(workspace, port, ['compose-offer.ts', writeSpec(workspace, hapagSpec()), '--dry-run']);
+    const body = JSON.parse(plain.stdout.slice(plain.stdout.indexOf('{'))).serviceCreates[0].body;
+    for (const key of ['relativeTimeframes', 'relationships']) assert.equal(key in body, false);
+    assert.deepEqual(body.timeframes, [{ kind: 'validity', dateFrom: '2024-10-16', dateTo: '2024-11-30' }]);
+  });
+});
+
+test('timeframe, relative timeframe and relationship values Heroes would refuse stop the run before any request', async () => {
+  const uuid = PARENT_SERVICE;
+  const stretch = (extra: Record<string, unknown>) => ({
+    timeframes: [{ kind: 'planned_transit', dateFrom: '2026-11-03', ...extra }],
+  });
+  const relative = (entry: Record<string, unknown>) => ({ relativeTimeframes: [entry] });
+  const cases: Array<[string, Record<string, unknown>, RegExp]> = [
+    ['one-sided stretch', stretch({ fromSequence: 1 }), /both be set or both be omitted/],
+    ['reversed stretch', stretch({ fromSequence: 2, toSequence: 1 }), /fromSequence must be lower than toSequence/],
+    ['stretch to a stop that is not there', stretch({ fromSequence: 1, toSequence: 9 }), /toSequence must identify exactly one service location/],
+    ['stretch bounds that are not integers', stretch({ fromSequence: 1, toSequence: '2' }), /must be integers/],
+    ['anchor equal to kind', relative({ kind: 'order_cutoff', anchorKind: 'order_cutoff' }), /anchorKind must differ from kind/],
+    ['dwell time without a duration', relative({ kind: 'dwell_time' }), /dwell_time requires a duration/],
+    ['dwell time in days', relative({ kind: 'dwell_time', duration: { value: 1, unit: 'calendar_day' } }), /minute or hour for dwell_time/],
+    ['unknown unit', relative({ kind: 'order_cutoff', offset: { value: 1, unit: 'week' } }), /offset\.unit must be one of minute, hour, calendar_day, working_day/],
+    ['fractional offset', relative({ kind: 'order_cutoff', offset: { value: 1.5, unit: 'hour' } }), /offset\.value must be an integer/],
+    ['zero duration', relative({ kind: 'dwell_time', duration: { value: 0, unit: 'hour' } }), /duration\.value must be a positive integer/],
+    ['clock time with seconds', relative({ kind: 'order_cutoff', timeOfDay: { to: '16:00:00' } }), /timeOfDay\.to must be local wall-clock time HH:MM/],
+    ['clock window backwards', relative({ kind: 'order_cutoff', timeOfDay: { from: '16:00', to: '09:00' } }), /timeOfDay\.from must be earlier than to/],
+    ['a typo that Heroes would drop', relative({ kind: 'order_cutoff', ofset: { value: 1, unit: 'hour' } }), /\.ofset is not a field/],
+    ['location sequence that is not a stop', relative({ kind: 'dwell_time', duration: { value: 1, unit: 'hour' }, locationSequence: 7 }), /locationSequence must identify exactly one service location/],
+    ['both ends of a relationship', { relationships: [{ type: 'fulfilled_by', fromServiceId: uuid, toServiceId: uuid }] }, /exactly one of fromServiceId/],
+    ['a relationship without an end', { relationships: [{ type: 'fulfilled_by' }] }, /exactly one of fromServiceId/],
+    ['a relationship to something that is not an id', { relationships: [{ type: 'fulfilled_by', toServiceId: 'svc-1' }] }, /must be the UUID of an existing service/],
+    ['an engine-owned relationship type', { relationships: [{ type: 'spawned_from', fromServiceId: uuid }] }, /spawned_from is engine-owned/],
+  ];
+  await withStub('heroes-compose-offer-parity-refused-', {}, async ({ workspace, port, requests }) => {
+    for (const [name, service, message] of cases) {
+      const specPath = writeSpec(workspace, routedSpec(service));
+      const result = await runTool(workspace, port, ['compose-offer.ts', specPath, '--dry-run']);
+      assert.equal(result.code, 4, `${name}: ${result.stderr || result.stdout}`);
+      const printed = JSON.parse(result.stdout.slice(result.stdout.indexOf('{')));
+      assert.equal(printed.reason, 'invalid_spec', name);
+      assert.match(printed.issues.join('\n'), message, name);
+    }
+    // Structural refusals come before the first request, not only before the first write.
+    assert.deepEqual(requests, []);
+  });
+});
+
+test('a relative timeframe kind outside the fetched catalog is refused before any write', async () => {
+  await withStub('heroes-compose-offer-parity-kind-', {}, async ({ workspace, port, requests }) => {
+    const specPath = writeSpec(workspace, routedSpec({
+      relativeTimeframes: [{ kind: 'order_cutoff', anchorKind: 'pickup' }, { kind: 'cutoff' }],
+    }));
+    const result = await runTool(workspace, port, ['compose-offer.ts', specPath]);
+    assert.equal(result.code, 4, result.stderr || result.stdout);
+    assert.deepEqual(writeRequests(requests), []);
+    const issues = JSON.parse(result.stdout.slice(result.stdout.indexOf('{'))).issues.join('\n');
+    assert.match(issues, /relativeTimeframes\[0\]\.anchorKind "pickup" is not in GET \/catalog\/timeframe-kinds/);
+    assert.match(issues, /relativeTimeframes\[1\]\.kind "cutoff" is not in GET \/catalog\/timeframe-kinds/);
   });
 });
 

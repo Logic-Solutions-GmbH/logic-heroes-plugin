@@ -100,13 +100,66 @@ vessel change that never happened.
 
 ## Timeframes
 
-Fetch `GET /catalog/timeframe-kinds`. `timeframe_kind` is a closed vocabulary
-(`validity`, `departure_window`, `arrival_deadline`, `cargo_ready`, `customs_clearance_by`), not
-free text. `validity` is the kind the offer-library validity filter searches, so a quote with a
-validity window should carry it.
+Fetch `GET /catalog/timeframe-kinds`. `timeframe_kind` is a closed vocabulary — `validity`,
+`departure_window`, `arrival_deadline`, `cargo_ready`, `customs_clearance_by`, `planned_transit`,
+`pickup_window`, `delivery_window`, `delivery_slot`, `order_cutoff`, `dwell_time` — not free text, so
+the catalog is what the helper checks against. `validity` is the kind the offer-library validity filter
+searches, so a quote with a validity window should carry it.
 
 `dateFrom` / `dateTo` go on the wire as ISO **strings** — `2024-10-16` or
 `2024-10-16T00:00:00Z`. Never a `Date` object, never a locale format.
+
+### A transit time for the whole service, or for one leg
+
+`planned_transit` is a dated window. Without more it covers the whole service. To scope it to one leg,
+add `fromSequence` and `toSequence`: the `sequence` of the two locations it runs between.
+
+```json
+"locations": [
+  { "code": "DEHAM", "role": "port_of_loading", "sequence": 1 },
+  { "code": "SGSIN", "role": "transshipment", "sequence": 2 },
+  { "code": "AUSYD", "role": "port_of_discharge", "sequence": 3 }
+],
+"timeframes": [
+  { "kind": "planned_transit", "dateFrom": "2026-11-03", "dateTo": "2026-12-12" },
+  { "kind": "planned_transit", "dateFrom": "2026-11-03", "dateTo": "2026-11-28", "fromSequence": 1, "toSequence": 2 },
+  { "kind": "planned_transit", "dateFrom": "2026-11-30", "dateTo": "2026-12-12", "fromSequence": 2, "toSequence": 3 }
+]
+```
+
+Heroes refuses a leg unless both ends are set, `fromSequence` is lower than `toSequence`, and each names
+**exactly one** location. In the Hapag example above, `port_of_discharge` and `destination` share
+sequence `3`, so no leg may end there; give them distinct sequences if a leg has to. A legacy location
+with no `sequence` counts as `0`. The helper checks all of this before the first request.
+
+### A timing with no date: `relativeTimeframes`
+
+A carrier often promises timing relative to the shipment's own dates — "delivery by 10:00 the working
+day after pickup", "order by 16:00 the working day before pickup", "90 minutes dwell at the load port".
+Put those in `relativeTimeframes`, not in `timeframes` with invented dates:
+
+```json
+"relativeTimeframes": [
+  { "kind": "arrival_deadline", "anchorKind": "pickup_window",
+    "offset": { "value": 1, "unit": "working_day" }, "timeOfDay": { "to": "10:00" } },
+  { "kind": "order_cutoff", "anchorKind": "pickup_window",
+    "offset": { "value": -1, "unit": "working_day" }, "timeOfDay": { "to": "16:00" } },
+  { "kind": "dwell_time", "duration": { "value": 90, "unit": "minute" }, "locationSequence": 1 }
+]
+```
+
+| Field | Meaning |
+| --- | --- |
+| `kind` | what the timing means; a catalog kind |
+| `anchorKind` | the **shipment's** timeframe kind it counts from; must differ from `kind`; omitted means the day the shipment states for `kind` |
+| `offset` | `{ value, unit }`, an integer, may be negative |
+| `duration` | `{ value, unit }`, a positive integer; **required** for `dwell_time`, in `minute` or `hour` |
+| `timeOfDay` | local `HH:MM`, `from` and/or `to`; `from` must be earlier than `to` |
+| `locationSequence` | the one location it applies at (dwell at pickup); omit for the whole service |
+
+`unit` is `minute`, `hour`, `calendar_day` or `working_day` (Monday–Friday, no public holidays). Heroes
+publishes no catalog for units, so the helper holds this list itself. A misspelt key is refused rather than
+dropped, because Heroes would drop it silently and the timing would be lost.
 
 ## Prices ride the advance, not the facets
 
@@ -258,6 +311,17 @@ carriage catalog.
   ]
 }
 ```
+
+A service may also say it is fulfilled by, or fulfils, a service that **already exists**:
+
+```json
+"relationships": [{ "type": "fulfilled_by", "fromServiceId": "550e8400-e29b-41d4-a716-446655440000" }]
+```
+
+`fromServiceId` makes that service the parent; `toServiceId` makes it the child. Exactly one is allowed,
+and it is the Heroes id of an existing service — not a `rowId` of this spec. The relationship is committed
+with the service. `spawned_from` is engine-owned and cannot be declared. A manually closed service refuses
+a new `fulfilled_by` child (`SERVICE_CLOSED`).
 
 `issuer` may name the carrier by `tenantKey`, or by `providerCode` —
 `{ "providerCode": { "type": "scac", "code": "HLCU" } }` — which the helper resolves through

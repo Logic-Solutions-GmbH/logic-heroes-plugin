@@ -85,6 +85,31 @@ interface SpecTimeframe {
   kind: string;
   dateFrom?: string;
   dateTo?: string;
+  /** Scopes the timeframe to the stretch between two locations; both or neither. */
+  fromSequence?: number;
+  toSequence?: number;
+}
+
+interface SpecQuantity {
+  value: number;
+  unit: string;
+}
+
+/** A timing stated against the shipment's own timeframes, with no date of its own. */
+interface SpecRelativeTimeframe {
+  kind: string;
+  anchorKind?: string;
+  offset?: SpecQuantity;
+  duration?: SpecQuantity;
+  timeOfDay?: { from?: string; to?: string };
+  locationSequence?: number;
+}
+
+/** `fulfilled_by` to an EXISTING service: the other one is the parent (`fromServiceId`) or the child (`toServiceId`). */
+interface SpecRelationship {
+  type: 'fulfilled_by';
+  fromServiceId?: string;
+  toServiceId?: string;
 }
 
 interface SpecCharge {
@@ -100,6 +125,8 @@ interface SpecService {
   carriage?: Carriage;
   locations?: SpecLocation[];
   timeframes?: SpecTimeframe[];
+  relativeTimeframes?: SpecRelativeTimeframe[];
+  relationships?: SpecRelationship[];
   subtypes?: string[];
   charges?: SpecCharge[];
 }
@@ -146,6 +173,157 @@ class Refusal extends Error {
 
 function refuse(code: number, reason: string, detail: Record<string, unknown> = {}): never {
   throw new Refusal(code, { status: 'refused', reason, ...detail });
+}
+
+/** `timeframe_unit` of an offset or duration (logic-heroes `journeys.timeframeUnit`); Heroes publishes no catalog for it. */
+const TIMEFRAME_UNITS = ['minute', 'hour', 'calendar_day', 'working_day'];
+const WALL_CLOCK = /^([01]\d|2[0-3]):[0-5]\d$/;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** How many locations carry each sequence. A legacy row without one sits at 0, as on the server. */
+function sequenceCounts(locations: unknown): Map<number, number> {
+  const counts = new Map<number, number>();
+  for (const location of Array.isArray(locations) ? locations : []) {
+    if (!isRecord(location)) continue;
+    const sequence = location.sequence === undefined ? 0 : location.sequence;
+    if (typeof sequence === 'number' && Number.isInteger(sequence)) {
+      counts.set(sequence, (counts.get(sequence) ?? 0) + 1);
+    }
+  }
+  return counts;
+}
+
+function checkQuantity(value: unknown, at: string, positive: boolean, issues: string[]): void {
+  if (!isRecord(value)) {
+    issues.push(`${at} must be { "value": <integer>, "unit": ${TIMEFRAME_UNITS.map((u) => `"${u}"`).join(' | ')} }`);
+    return;
+  }
+  for (const key of Object.keys(value)) {
+    if (key !== 'value' && key !== 'unit') issues.push(`${at}.${key} is not a field (value, unit)`);
+  }
+  if (typeof value.value !== 'number' || !Number.isInteger(value.value) || (positive && value.value <= 0)) {
+    issues.push(`${at}.value must be ${positive ? 'a positive' : 'an'} integer`);
+  }
+  if (typeof value.unit !== 'string' || !TIMEFRAME_UNITS.includes(value.unit)) {
+    issues.push(`${at}.unit must be one of ${TIMEFRAME_UNITS.join(', ')}`);
+  }
+}
+
+/**
+ * The `relativeTimeframes` checks Heroes makes before any write (`createServiceRelativeTimeframeSchema` and
+ * `validateRelativeTimeframes`), so `--dry-run` proves them rather than only the first write.
+ */
+function checkRelativeTimeframes(raw: unknown, locations: unknown, at: string, issues: string[]): void {
+  if (!Array.isArray(raw)) {
+    issues.push(`${at} must be an array`);
+    return;
+  }
+  const counts = sequenceCounts(locations);
+  const fields = ['kind', 'anchorKind', 'offset', 'duration', 'timeOfDay', 'locationSequence'];
+  for (const [index, entry] of raw.entries()) {
+    const here = `${at}[${index}]`;
+    if (!isRecord(entry)) {
+      issues.push(`${here} must be an object`);
+      continue;
+    }
+    for (const key of Object.keys(entry)) {
+      // A typo here would be dropped by Heroes and the timing silently lost.
+      if (!fields.includes(key)) issues.push(`${here}.${key} is not a field (${fields.join(', ')})`);
+    }
+    if (!nonEmptyString(entry.kind)) issues.push(`${here}.kind is required`);
+    if (entry.anchorKind !== undefined && !nonEmptyString(entry.anchorKind)) issues.push(`${here}.anchorKind must be a timeframe kind`);
+    if (entry.anchorKind !== undefined && entry.anchorKind === entry.kind) issues.push(`${here}.anchorKind must differ from kind`);
+    if (entry.offset !== undefined) checkQuantity(entry.offset, `${here}.offset`, false, issues);
+    if (entry.duration !== undefined) checkQuantity(entry.duration, `${here}.duration`, true, issues);
+    if (entry.timeOfDay !== undefined) {
+      const timeOfDay = entry.timeOfDay;
+      if (!isRecord(timeOfDay)) issues.push(`${here}.timeOfDay must be { "from"?: "HH:MM", "to"?: "HH:MM" }`);
+      else {
+        for (const key of Object.keys(timeOfDay)) {
+          if (key !== 'from' && key !== 'to') issues.push(`${here}.timeOfDay.${key} is not a field (from, to)`);
+        }
+        for (const side of ['from', 'to'] as const) {
+          if (timeOfDay[side] !== undefined && !(typeof timeOfDay[side] === 'string' && WALL_CLOCK.test(timeOfDay[side] as string))) {
+            issues.push(`${here}.timeOfDay.${side} must be local wall-clock time HH:MM (00:00–23:59)`);
+          }
+        }
+        if (
+          typeof timeOfDay.from === 'string' && typeof timeOfDay.to === 'string' &&
+          WALL_CLOCK.test(timeOfDay.from) && WALL_CLOCK.test(timeOfDay.to) && timeOfDay.from >= timeOfDay.to
+        ) {
+          issues.push(`${here}.timeOfDay.from must be earlier than to`);
+        }
+      }
+    }
+    if (entry.kind === 'dwell_time') {
+      if (entry.duration === undefined) issues.push(`${here}: dwell_time requires a duration`);
+      else if (isRecord(entry.duration) && entry.duration.unit !== 'minute' && entry.duration.unit !== 'hour') {
+        issues.push(`${here}.duration.unit must be minute or hour for dwell_time`);
+      }
+    }
+    if (entry.locationSequence !== undefined) {
+      const sequence = entry.locationSequence;
+      if (typeof sequence !== 'number' || !Number.isInteger(sequence)) issues.push(`${here}.locationSequence must be an integer`);
+      else if ((counts.get(sequence) ?? 0) !== 1) {
+        issues.push(`${here}.locationSequence must identify exactly one service location with a sequence`);
+      }
+    }
+  }
+}
+
+/** The route-stretch checks of `validateTimeframeAnchors`: a stretch names two distinct, unambiguous locations. */
+function checkTimeframeStretch(timeframe: Record<string, unknown>, locations: unknown, at: string, issues: string[]): void {
+  const hasFrom = timeframe.fromSequence !== undefined;
+  const hasTo = timeframe.toSequence !== undefined;
+  if (hasFrom !== hasTo) {
+    issues.push(`${at}: fromSequence and toSequence must either both be set or both be omitted`);
+    return;
+  }
+  if (!hasFrom) return;
+  const { fromSequence, toSequence } = timeframe;
+  if (typeof fromSequence !== 'number' || !Number.isInteger(fromSequence) || typeof toSequence !== 'number' || !Number.isInteger(toSequence)) {
+    issues.push(`${at}.fromSequence and toSequence must be integers`);
+    return;
+  }
+  if (fromSequence >= toSequence) {
+    issues.push(`${at}.fromSequence must be lower than toSequence`);
+    return;
+  }
+  const counts = sequenceCounts(locations);
+  for (const field of ['fromSequence', 'toSequence'] as const) {
+    if ((counts.get(timeframe[field] as number) ?? 0) !== 1) {
+      issues.push(`${at}.${field} must identify exactly one service location with a sequence`);
+    }
+  }
+}
+
+/** `relationships` as `POST /services` takes them at creation: `fulfilled_by` to one existing service, by id. */
+function checkRelationships(raw: unknown, at: string, issues: string[]): void {
+  if (!Array.isArray(raw)) {
+    issues.push(`${at} must be an array`);
+    return;
+  }
+  for (const [index, entry] of raw.entries()) {
+    const here = `${at}[${index}]`;
+    if (!isRecord(entry)) {
+      issues.push(`${here} must be an object`);
+      continue;
+    }
+    for (const key of Object.keys(entry)) {
+      if (key !== 'type' && key !== 'fromServiceId' && key !== 'toServiceId') {
+        issues.push(`${here}.${key} is not a field (type, fromServiceId, toServiceId)`);
+      }
+    }
+    if (entry.type !== 'fulfilled_by') {
+      issues.push(`${here}.type must be "fulfilled_by" (spawned_from is engine-owned and cannot be declared)`);
+    }
+    const ends = ['fromServiceId', 'toServiceId'].filter((key) => entry[key] !== undefined);
+    if (ends.length !== 1) {
+      issues.push(`${here} needs exactly one of fromServiceId (that service is the parent) or toServiceId (the child)`);
+    } else if (typeof entry[ends[0]] !== 'string' || !UUID.test(entry[ends[0]] as string)) {
+      issues.push(`${here}.${ends[0]} must be the UUID of an existing service`);
+    }
+  }
 }
 
 /**
@@ -242,8 +420,12 @@ function readSpec(path: string): { spec?: OfferSpec; issues: string[] } {
       if (timeframe.dateFrom === undefined && timeframe.dateTo === undefined) {
         issues.push(`${timeframeAt} needs dateFrom, dateTo, or both`);
       }
+      checkTimeframeStretch(timeframe, raw.locations, timeframeAt, issues);
     }
     if (raw.timeframes !== undefined && !Array.isArray(raw.timeframes)) issues.push(`${at}.timeframes must be an array`);
+
+    if (raw.relativeTimeframes !== undefined) checkRelativeTimeframes(raw.relativeTimeframes, raw.locations, `${at}.relativeTimeframes`, issues);
+    if (raw.relationships !== undefined) checkRelationships(raw.relationships, `${at}.relationships`, issues);
 
     if (raw.subtypes !== undefined) {
       if (!Array.isArray(raw.subtypes)) issues.push(`${at}.subtypes must be an array`);
@@ -362,6 +544,17 @@ function validateAgainstCatalogs(spec: OfferSpec, catalogs: Catalogs): string[] 
         );
       }
     }
+    for (const [relativeIndex, relative] of (service.relativeTimeframes ?? []).entries()) {
+      for (const field of ['kind', 'anchorKind'] as const) {
+        const value = relative[field];
+        if (value !== undefined && !catalogs.timeframeKinds.has(value)) {
+          issues.push(
+            `${at}.relativeTimeframes[${relativeIndex}].${field} "${value}" is not in ` +
+              `GET /catalog/timeframe-kinds (${sorted(catalogs.timeframeKinds)})`,
+          );
+        }
+      }
+    }
     for (const subtype of service.subtypes ?? []) {
       if (!catalogs.assetSubtypes.has(subtype)) {
         issues.push(
@@ -450,11 +643,15 @@ export function serviceCreateBody(
             // ISO strings on the wire — Heroes converts to Date in the handler.
             ...(timeframe.dateFrom !== undefined ? { dateFrom: timeframe.dateFrom } : {}),
             ...(timeframe.dateTo !== undefined ? { dateTo: timeframe.dateTo } : {}),
+            ...(timeframe.fromSequence !== undefined ? { fromSequence: timeframe.fromSequence } : {}),
+            ...(timeframe.toSequence !== undefined ? { toSequence: timeframe.toSequence } : {}),
           })),
         }
       : {}),
+    ...(service.relativeTimeframes?.length ? { relativeTimeframes: service.relativeTimeframes } : {}),
     ...(service.subtypes?.length ? { subtypes: service.subtypes } : {}),
     ...(service.carriage ? { carriage: service.carriage } : {}),
+    ...(service.relationships?.length ? { relationships: service.relationships } : {}),
   };
 }
 
