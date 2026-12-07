@@ -2,6 +2,8 @@
 
 Sources, all in logic-heroes: `apps/api/src/lib/middleware/meter.ts`, `rate-limit.ts`, `body-limit.ts` and `docs/usage-credits/request-path.md`. The bundled tools handle these in `heroes-tools/lib.ts`. No tool retries a request by itself.
 
+**Checked against Heroes API 0.1.348** (OpenAPI `info.version`, logic-heroes commit `78075e7a`). The API publishes its version at `https://api.logicheroes.network/openapi`; when it moves on, re-check the sections below before trusting them.
+
 ## Failures and what to do
 
 | Status / code | Meaning | What the tool prints | What the agent does |
@@ -41,3 +43,47 @@ List endpoints serve at most 500 rows per page (`LIST_PAGE_MAX`) and report the 
 - A `nextOffset` that does not advance is an error, never a loop. A hard stop applies at 1000 pages.
 - `GET /services/requests` (used by `list-requests.ts`) is not paged by Heroes, so that tool is unchanged. Per-event attachment lists and `GET /services/{id}/strategies` are not paged either.
 - A caller that needs a reduced page can still use `api()` with its own `limit`/`offset` query.
+
+## API key permissions per tool
+
+A key carries CRUD bits per scope (logic-heroes `packages/permissions/src/policies.ts`, `POLICIES.apiKeys`). `read` covers both `GET` of one row and a list. A missing bit is a 403 on the first call, so give the peer's key what its tools need. The permissions each route checks are declared on the route (`apiKeyAuthMiddleware`) in `apps/api/src/modules/**/routes`.
+
+| Tool | Heroes calls | Key needs |
+| --- | --- | --- |
+| `list-requests.ts` | `GET /services/requests` | `services.read` |
+| `service-status.ts` | service, manifest, events, strategies, attachments, download URLs | `services.read`, `events.read` |
+| `watch-service.ts` | events, strategies, attachments, download URLs | `events.read` |
+| `service-capabilities.ts` | `GET /services/{id}/capabilities`, `.../strategies/{key}/capabilities` | `services.read`, `events.read` |
+| `quote-request.ts`, `counter-quotation.ts`, `accept-quotation.ts` | `POST /services/{id}/events` | `events.create` |
+| `accept-strategy.ts`, `reject-strategy.ts`, `end-quotation.ts` | `GET /services/{id}/strategies`, then `POST .../events` | `events.read`, `events.create` |
+| `upload-attachment.ts`, and any `--attach` | `POST /events/attachments` | `events.update` |
+| `request-quotation.ts` | journey, service, first event; releases a journey it made on failure | `journey.create`, `services.create`, `events.create`, `journey.delete` |
+| `create-shipment.ts` | the same three writes; `--collaborator` adds one more | `journey.create`, `services.create`, `events.create`, `journey.delete`, plus `services.update` for `--collaborator` |
+| `create-shipment.ts --atomic` | `POST /journeys/arrange-shipment` | `journey.create`, `services.create`, `events.create` (all three, together), plus `services.update` for `--collaborator` |
+| `compose-offer.ts` | journey, services, quote advance, document upload, `GET /catalog/services`, `GET /tenants/by-provider-code`; releases what it made on a definitive refusal | `journey.create`, `services.create`, `events.create`, `events.update`, `catalog.read`, `tenants.read` (provider-code issuers), `services.delete` and `journey.delete` (release) |
+| `compose-offer.ts --journey-id` | the above, plus `GET /journeys/{id}` and `GET /journeys/{id}/services` | add `journey.read`, `services.read` |
+| `compose-offer.ts --atomic` | `POST /journeys/arrange-offer`, a read-back of each service, then the quote advance | `journey.create`, `services.create`, **`journey.update`**, `events.create` (all four, together), plus `services.read`, `events.update`, `catalog.read`, `tenants.read`, and `services.delete` and `journey.delete` for a release |
+| `add-service-collaborator.ts`, `close-service.ts`, `reopen-service.ts` | `POST /services/{id}/collaborators`, `/close`, `/reopen` | `services.update` |
+| `link-service-assets.ts` | `POST /assets`, `GET /assets/{ref}`, the service manifest | `assets.create`, `assets.read`, `services.read`, `services.update` |
+| `asset-status.ts` | `GET /assets/{ref}`, service, manifest | `assets.read`, `services.read` |
+| `sync-rate-catalog.ts` and the rate-book tools | `GET /catalog/services`, `GET /strategies/templates`, and the vocabulary catalogs | `catalog.read`, `events.read` |
+
+Three things this table makes easy to miss:
+
+- **`arrange-*` need the union of what they wrap.** `arrange-offer` declares `journey.create`, `services.create`, `journey.update` and `events.create` for every call, even an offer with no relationships, so a key that can compose an offer step by step may still get a 403 from `--atomic` for lack of `journey.update`.
+- **The vocabulary catalogs ask for no permission,** only a valid key: `GET /catalog/asset-types`, `/asset-subtypes`, `/reference-types`, `/location-roles`, `/timeframe-kinds`, `GET /locodes/{code}` and `GET /tenants/discover`. `GET /catalog/services` is the exception (`catalog.read`).
+- **A release needs delete.** The cleanup after a refused step uses `DELETE /services/{id}` (`services.delete`) and `DELETE /journeys/{id}` (`journey.delete`). Without them a failed run cannot release what it made and exits `10` instead of its own code.
+
+Tenant admin, API-key management, webhooks and billing live under other scopes and are not used by any tool here.
+
+## One-call arrangements
+
+`POST /journeys/arrange-shipment` and `POST /journeys/arrange-offer` make the same writes as their separate calls in one transaction, charged exactly as those calls are: if any part is refused, nothing is created and nothing is charged. A refusal carries `details.part` (`journey`, `service`, `relationships` or `strategy`) and, for a refused service, `details.index`; the tools print both. Both honour `Idempotency-Key`. See `handshake.md` (`create-shipment.ts --atomic`) and `offer.md` (`compose-offer.ts --atomic`). Both remain opt-in: the stepwise tools and their exit codes are unchanged.
+
+## Routes outside the published spec
+
+Two routes the plugin depends on are **not in the published OpenAPI document** (0.1.348 lists neither): `GET /tenants/discover` (an exact `tenantKey` check for any valid key) and `GET /tenants/by-provider-code/{type}/{code}` (SCAC and similar codes, `tenants.read`). Both exist and work, but a route that is not in the spec can change without a version note. `compose-offer.ts` treats a `404` from the second as "not enrolled" and stops with `issuer_not_in_network` (exit `5`); any other failure is surfaced, never guessed around. If either route changes, the symptom is a `404` or `403` on the first resolution step, before anything is written.
+
+## Out of scope on purpose
+
+The plugin is a local, polling, tenant-scoped negotiation agent with no public endpoint. It does not use: webhooks (they need a public receiver), visibility and tracking subscriptions, trips and coordinates, journey groups, tenant, API-key and organisation administration, billing administration, or `POST /journeys/{id}/instantiate`. `GET /services/requests` still does not list RFQ strategies, so an RFQ reaches a provider by the service id handed over out of band.

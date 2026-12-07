@@ -135,7 +135,7 @@ for (const file of files) {
 
 const publicRepository = 'https://github.com/Logic-Solutions-GmbH/logic-heroes-plugin';
 const publisherName = 'Logic Solutions GmbH';
-const releaseVersion = '1.0.0';
+const releaseVersion = '1.1.0';
 for (const manifest of ['.codex-plugin/plugin.json', '.claude-plugin/plugin.json', '.cursor-plugin/plugin.json']) {
   const path = join(pluginRoot, manifest);
   const json = JSON.parse(readFileSync(path, 'utf8'));
