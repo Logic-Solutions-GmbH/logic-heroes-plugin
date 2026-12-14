@@ -1,0 +1,68 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ServiceRequest version="3" language="English">
+  <Booking>
+    <Reference>SI2611.3</Reference>
+    <JourneyID>7cc56d7a-1fd5-4d64-a0c1-d65452f3db7c</JourneyID>
+    <OriginCountryId>56</OriginCountryId>
+    <OriginCountry>GERMANY</OriginCountry>
+    <DestinationCountryId>208</DestinationCountryId>
+    <DestinationCountry>EL SALVADOR</DestinationCountry>
+    <FinalDestination>El Ronco - Planta de Cemento / Metapán</FinalDestination>
+  </Booking>
+  <Issuer>
+    <TenantKey>continental-link-sa-gt</TenantKey>
+    <Name>CONTINENTAL LINK S.A.</Name>
+    <RequestedBy>
+      <Email>stephanreinhardt@contilink.com.gt</Email>
+    </RequestedBy>
+  </Issuer>
+  <Partner>
+    <TenantKey>schryver-co</TenantKey>
+    <Name>Schryver de Colombia SAS</Name>
+  </Partner>
+  <Parties>
+    <Shipper>
+      <Name>VENTILATORENFABRIK OELDE GMBH</Name>
+      <Address>
+        <Line>ROBERT-SCHUMAN-RING 21</Line>
+        <Line>OELDE EX 59302</Line>
+      </Address>
+    </Shipper>
+    <Consignee>
+      <Name>Holcim El Salvador S.A de C.V</Name>
+      <Address>
+        <Line>Calle Holcim</Line>
+        <Line>Avenida El Espino</Line>
+        <Line>Urbanización Madre Selva</Line>
+        <Line>Antiguo Cuscatlán</Line>
+        <Line>La Libertad</Line>
+        <Line>EL SALVADOR</Line>
+      </Address>
+    </Consignee>
+  </Parties>
+  <References>
+    <ShipperReference>
+      <Line>4774012918</Line>
+    </ShipperReference>
+  </References>
+  <ServiceRequested>
+    <ServiceID>cc7edb73-a545-4c5d-a6f1-39390692912d</ServiceID>
+    <Key>freight_forwarding</Key>
+  </ServiceRequested>
+  <Services>
+    <Service>
+      <ServiceID>2fc7005b-d20f-452b-ab59-1611ec2e0d7c</ServiceID>
+      <Key>freight_forwarding</Key>
+    </Service>
+    <Service>
+      <ServiceID>cc7edb73-a545-4c5d-a6f1-39390692912d</ServiceID>
+      <Key>freight_forwarding</Key>
+    </Service>
+  </Services>
+  <Terms>
+    <Incoterm>EXW</Incoterm>
+  </Terms>
+  <CommentsAndTerms language="English">
+    <Comments>Holcim customer (leg 1 assigner): holcim-el-salvador. Leg 1 service 2fc7005b-d20f-452b-ab59-1611ec2e0d7c (holcim-el-salvador to continental-link-sa-gt). Source documents: PO4774012918.PDF.</Comments>
+  </CommentsAndTerms>
+</ServiceRequest>
