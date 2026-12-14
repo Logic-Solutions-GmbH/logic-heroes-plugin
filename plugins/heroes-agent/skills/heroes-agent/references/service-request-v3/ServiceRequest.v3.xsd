@@ -142,7 +142,15 @@
       <xs:element name="JourneyID" type="xs:string" minOccurs="0"/>
       <xs:element name="MainTransport" type="TransportModeType" minOccurs="0"/>
       <xs:element name="OperationType" type="xs:string" minOccurs="0"/>
+      <!--
+        OriginCountryId and DestinationCountryId are the TMS country identities
+        (cd_identityPais). The builder does not write them today, but a sender
+        may add them, each right before its country name, and the receiver
+        (TransportOrderXmlParserService.ParseBooking) reads both as integers.
+      -->
+      <xs:element name="OriginCountryId" type="xs:integer" minOccurs="0"/>
       <xs:element name="OriginCountry" type="xs:string" minOccurs="0"/>
+      <xs:element name="DestinationCountryId" type="xs:integer" minOccurs="0"/>
       <xs:element name="DestinationCountry" type="xs:string" minOccurs="0"/>
       <xs:element name="FinalDestination" type="xs:string" minOccurs="0"/>
       <xs:element name="Year" type="xs:string" minOccurs="0"/>

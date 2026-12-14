@@ -1,0 +1,78 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ServiceRequest version="3" language="English">
+  <Booking>
+    <Reference>SI2611.4</Reference>
+    <JourneyID>3451fbfb-3eb1-4cac-b441-05ae20f56f69</JourneyID>
+    <OriginCountryId>67</OriginCountryId>
+    <OriginCountry>SPAIN</OriginCountry>
+    <DestinationCountryId>208</DestinationCountryId>
+    <DestinationCountry>EL SALVADOR</DestinationCountry>
+  </Booking>
+  <Issuer>
+    <TenantKey>continental-link-sa-gt</TenantKey>
+    <Name>CONTINENTAL LINK S.A.</Name>
+    <RequestedBy>
+      <Email>stephanreinhardt@contilink.com.gt</Email>
+    </RequestedBy>
+  </Issuer>
+  <Partner>
+    <TenantKey>schryver-co</TenantKey>
+    <Name>Schryver de Colombia SAS</Name>
+  </Partner>
+  <Parties>
+    <Shipper>
+      <Name>RODIMECSA, S.L.</Name>
+      <Address>
+        <Line>Polígono Industrial Finanzauto</Line>
+        <Line>C/Estaño nº 10</Line>
+        <Line>28500 Arganda del Rey</Line>
+        <Line>(Madrid)</Line>
+        <Line>SPAIN</Line>
+      </Address>
+    </Shipper>
+    <Consignee>
+      <Name>Holcim El Salvador S.A de C.V</Name>
+      <Address>
+        <Line>Calle Holcim</Line>
+        <Line>Avenida El Espino</Line>
+        <Line>Urbanización Madre Selva</Line>
+        <Line>Antiguo Cuscatlán</Line>
+        <Line>La Libertad</Line>
+        <Line>EL SALVADOR</Line>
+      </Address>
+    </Consignee>
+  </Parties>
+  <References>
+    <ShipperReference>
+      <Line>4774013525</Line>
+      <Line>4774013660</Line>
+      <Line>4774013788</Line>
+      <Line>4774013789</Line>
+      <Line>4774013996</Line>
+      <Line>4774013884</Line>
+      <Line>4774013925</Line>
+      <Line>4774014020</Line>
+      <Line>4774013878</Line>
+    </ShipperReference>
+  </References>
+  <ServiceRequested>
+    <ServiceID>3903dd83-6c1c-4e1e-afd7-4da055312a53</ServiceID>
+    <Key>freight_forwarding</Key>
+  </ServiceRequested>
+  <Services>
+    <Service>
+      <ServiceID>2a933388-9b44-411b-a23c-5d8f6bdb3c17</ServiceID>
+      <Key>freight_forwarding</Key>
+    </Service>
+    <Service>
+      <ServiceID>3903dd83-6c1c-4e1e-afd7-4da055312a53</ServiceID>
+      <Key>freight_forwarding</Key>
+    </Service>
+  </Services>
+  <Terms>
+    <Incoterm>EXW</Incoterm>
+  </Terms>
+  <CommentsAndTerms language="English">
+    <Comments>Holcim customer (leg 1 assigner): holcim-el-salvador. Leg 1 service 2a933388-9b44-411b-a23c-5d8f6bdb3c17 (holcim-el-salvador to continental-link-sa-gt). Source documents: 187.- 2026187_260277_20260429_HOLCIM EL SALVADOR (1).pdf; 223.- 2026223_260401_20260519_HOLCIM EL SALVADOR (3) (1).pdf; 369.- 2026369_260558_20260727_HOLCIM EL SALVADOR.pdf; 370.- 2026370_260576_20260727_HOLCIM EL SALVADOR (1).pdf; 437.-2026437_260681_20260918_HOLCIM EL SALVADOR (1).pdf; 438.- 2026438_260684_20260918_HOLCIM EL SALVADOR (1).pdf; 482.- 2026482_260754_20261013_HOLCIM EL SALVADOR (1) (1).pdf; 483.- 2026483_260788_20261013_HOLCIM EL SALVADOR (2).pdf; 484.- 2026484_260789_20261013_HOLCIM EL SALVADOR (1).pdf.</Comments>
+  </CommentsAndTerms>
+</ServiceRequest>

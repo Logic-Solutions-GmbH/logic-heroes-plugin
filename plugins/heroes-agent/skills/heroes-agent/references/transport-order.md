@@ -34,6 +34,7 @@ Snapshot vendored in this plugin: **2026-10-21**. Refresh when logic-core change
 | `Booking/JourneyID` | Heroes journey UUID |
 | `ServiceRequested/Key` | Service template key (`sea_fcl`, `pre_carriage`, …) |
 | `ServiceRequested/ServiceID`, `Services/Service/ServiceID` | Heroes service UUIDs (inspect with `service-status.ts`) |
+| `Booking/OriginCountryId`, `Booking/DestinationCountryId` | Optional TMS country identities (`cd_identityPais`, integers), each written right before `OriginCountry` / `DestinationCountry`. Not written by the logic-core builder today; read by `TransportOrderXmlParserService.ParseBooking` as integers. Added to the schema copy on 2026-12-14 |
 
 ## Agent workflow
 
